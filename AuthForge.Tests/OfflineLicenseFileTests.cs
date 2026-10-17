@@ -11,6 +11,7 @@ using Xunit;
 
 namespace AuthForge.Tests;
 
+[Collection(TestNonceCollection.Name)]
 public class OfflineLicenseFileTests
 {
     private sealed class OfflineVectors

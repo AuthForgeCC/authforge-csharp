@@ -1059,7 +1059,212 @@ namespace AuthForge
             }
         }
 
+        // HWID v2: sha256("authforge-hwid-v2|" + appId + "|" + machineId), where machineId is
+        // the OS machine id (macOS IOPlatformUUID, Linux /etc/machine-id, Windows MachineGuid).
+        // Every SDK derives the same value; conformance is pinned by hwid_vectors.json.
+        internal const string HwidV2Prefix = "authforge-hwid-v2|";
+        private const int MachineIdCommandTimeoutMs = 2000;
+        private static readonly string[] LinuxMachineIdPaths = { "/etc/machine-id", "/var/lib/dbus/machine-id" };
+        private static readonly Regex IoregPlatformUuidRegex = new Regex("\"IOPlatformUUID\"\\s*=\\s*\"([^\"]+)\"", RegexOptions.CultureInvariant);
+        private static readonly char[] AsciiWhitespace = { ' ', '\t', '\r', '\n' };
+
         private string ComputeHwid()
+        {
+            string machineId;
+            try
+            {
+                machineId = ReadOsMachineId() ?? ("legacy:" + ComputeLegacyFingerprint());
+            }
+            catch
+            {
+                machineId = "legacy:" + ComputeLegacyFingerprint();
+            }
+            return HwidFromMachineId(AppId, machineId);
+        }
+
+        /// <summary>Derive the HWID from an already-normalized machine id (or a <c>legacy:</c> fallback id).</summary>
+        internal static string HwidFromMachineId(string appId, string machineId)
+        {
+            byte[] hash;
+            using (var sha256 = SHA256.Create())
+            {
+                hash = sha256.ComputeHash(Encoding.UTF8.GetBytes(HwidV2Prefix + appId + "|" + machineId));
+            }
+            return ToHexLower(hash);
+        }
+
+        /// <summary>Trim and lowercase an OS machine id; <c>null</c> when it is not a usable id.</summary>
+        internal static string? NormalizeMachineId(string? raw)
+        {
+            if (raw is null)
+            {
+                return null;
+            }
+
+            var value = raw.Trim(AsciiWhitespace).ToLowerInvariant();
+            if (value.Length < 8 || value.Length > 128)
+            {
+                return null;
+            }
+
+            var hasSignificant = false;
+            foreach (var c in value)
+            {
+                var isHex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+                if (!isHex && c != '-')
+                {
+                    return null;
+                }
+                if (c != '0' && c != '-')
+                {
+                    hasSignificant = true;
+                }
+            }
+
+            return hasSignificant ? value : null;
+        }
+
+        /// <summary>Extract IOPlatformUUID from <c>ioreg -rd1 -c IOPlatformExpertDevice</c> output.</summary>
+        internal static string? ParseIoregPlatformUuid(string? output)
+        {
+            if (output is null)
+            {
+                return null;
+            }
+
+            var match = IoregPlatformUuidRegex.Match(output);
+            return match.Success ? match.Groups[1].Value : null;
+        }
+
+        /// <summary>Extract MachineGuid from <c>reg.exe query ... /v MachineGuid</c> output.</summary>
+        internal static string? ParseRegQueryMachineGuid(string? output)
+        {
+            if (output is null)
+            {
+                return null;
+            }
+
+            foreach (var line in output.Split('\n'))
+            {
+                var tokens = line.Split(AsciiWhitespace, StringSplitOptions.RemoveEmptyEntries);
+                if (tokens.Length >= 3
+                    && string.Equals(tokens[0], "MachineGuid", StringComparison.OrdinalIgnoreCase)
+                    && tokens[1] == "REG_SZ")
+                {
+                    return tokens[2];
+                }
+            }
+
+            return null;
+        }
+
+        private static string? ReadOsMachineId()
+        {
+            try
+            {
+                if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
+                {
+                    return NormalizeMachineId(ParseIoregPlatformUuid(
+                        RunMachineIdCommand("/usr/sbin/ioreg", "-rd1 -c IOPlatformExpertDevice")));
+                }
+
+                if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
+                {
+                    foreach (var file in LinuxMachineIdPaths)
+                    {
+                        try
+                        {
+                            var id = NormalizeMachineId(System.IO.File.ReadAllText(file));
+                            if (id != null)
+                            {
+                                return id;
+                            }
+                        }
+                        catch
+                        {
+                            // Missing or unreadable: try the next source.
+                        }
+                    }
+
+                    return null;
+                }
+
+                if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+                {
+                    var systemRoot = Environment.GetEnvironmentVariable("SystemRoot");
+                    if (string.IsNullOrEmpty(systemRoot))
+                    {
+                        systemRoot = @"C:\Windows";
+                    }
+                    var regExe = System.IO.Path.Combine(systemRoot, "System32", "reg.exe");
+                    var output = RunMachineIdCommand(
+                        regExe,
+                        "query \"HKLM\\SOFTWARE\\Microsoft\\Cryptography\" /v MachineGuid /reg:64");
+                    return NormalizeMachineId(ParseRegQueryMachineGuid(output));
+                }
+            }
+            catch
+            {
+                // Fall through to the legacy fingerprint.
+            }
+
+            return null;
+        }
+
+        /// <summary>Runs a command and returns its full stdout, or <c>null</c> on any failure.</summary>
+        private static string? RunMachineIdCommand(string fileName, string arguments)
+        {
+            try
+            {
+                var startInfo = new ProcessStartInfo
+                {
+                    FileName = fileName,
+                    Arguments = arguments,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                };
+
+                using var process = Process.Start(startInfo);
+                if (process is null)
+                {
+                    return null;
+                }
+
+                // Read asynchronously so a full pipe buffer cannot block the child past the timeout.
+                // Stderr is drained and discarded.
+                var stdoutTask = process.StandardOutput.ReadToEndAsync();
+                _ = process.StandardError.ReadToEndAsync();
+                if (!process.WaitForExit(MachineIdCommandTimeoutMs))
+                {
+                    try
+                    {
+                        process.Kill();
+                    }
+                    catch
+                    {
+                        // Ignore kill failures.
+                    }
+
+                    return null;
+                }
+
+                if (!stdoutTask.Wait(MachineIdCommandTimeoutMs))
+                {
+                    return null;
+                }
+
+                return process.ExitCode == 0 ? stdoutTask.Result : null;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        // Pre-2.0 fingerprint, kept only as the fallback when no OS machine id is readable.
+        private string ComputeLegacyFingerprint()
         {
             var mac = SafeMacAddress();
             var cpu = SafeCpuInfo();

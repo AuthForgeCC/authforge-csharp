@@ -18,7 +18,7 @@ Everything in this list ships in `AuthForgeClient.cs` today:
 - **Ed25519 signature verification** on every `/auth/validate` and `/auth/heartbeat` response; tampered or unsigned responses are rejected.
 - **Key rotation**: a single-key constructor (also accepts a comma-separated string) and an `IEnumerable<string>` rotation-set constructor. The SDK trusts a signature that matches **any** key, so you can roll the server-side signing key without breaking deployed clients.
 - **Nonce anti-replay**: a fresh 128-bit nonce is sent on every request and the echoed nonce in the signed payload is checked before the response is accepted.
-- **HWID fingerprinting**: deterministic device hash from MAC + CPU + disk serial, with graceful per-component fallback.
+- **HWID**: derived from the OS machine id (macOS `IOPlatformUUID`, Linux `/etc/machine-id`, Windows `MachineGuid`), identical across all AuthForge SDKs for the same app and machine.
 - **`hwidOverride`**: bind to any identity instead of the machine (for example `tg:<id>`, `discord:<id>`).
 - **Seat enforcement**: the server binds each HWID into a license's free slots up to `maxHwidSlots`; `HwidCount` / `MaxHwidSlots` are surfaced on the validate result. A shared (unlimited-seat) key skips per-device binding.
 - **Grace period by default, online check-ins on demand** (see [Grace period and online check-ins](#grace-period-and-online-check-ins)).
@@ -91,7 +91,7 @@ var client = new AuthForgeClient(
 | `onFailure` | Action\<string, Exception?\> | `null` | Callback on auth failure |
 | `requestTimeout` | int | `15` | HTTP request timeout in seconds |
 | `ttlSeconds` | int? | `null` (server default: 86400, 24h) | Requested grace period duration in seconds (the session token lifetime). Server clamps to `[3600, 604800]` (1h to 7d); preserved across online check-in refreshes. |
-| `hwidOverride` | string? | `null` | Optional custom hardware/subject identifier. When set to a non-empty value, the SDK uses it instead of machine fingerprinting. |
+| `hwidOverride` | string? | `null` | Optional custom hardware/subject identifier. When set to a non-empty value, the SDK uses it instead of the machine-derived HWID. |
 
 ### Identity-based binding example (Telegram/Discord)
 
@@ -159,7 +159,7 @@ if (client.LoginFromFile("license.authforge"))
 }
 ```
 
-Collect the HWID from the same SDK build that will load the file: fingerprints are not portable across SDKs or languages. After `LoginFromFile()`, `GetSessionKind()` returns `SessionKind.Offline` (`SessionKind.Online` after `Login()`, `null` when logged out).
+Since 2.0 every AuthForge SDK derives the same HWID for the same app and machine, so the HWID can come from any SDK build of the same app (the exception is the legacy fallback on machines without an OS machine id; see [Hardware ID](#hardware-id)). HWIDs collected before 2.0 no longer match. After `LoginFromFile()`, `GetSessionKind()` returns `SessionKind.Offline` (`SessionKind.Online` after `Login()`, `null` when logged out).
 
 `AuthForgeClient.VerifyLicenseFile(text, appId, publicKeys, hwid)` (static) and `client.VerifyLicenseFile(pathOrText)` perform the same checks without touching client state and return a `VerifyLicenseFileResult` (`Ok`, `Error`, `License`). Failure codes, in check order: `bad_armor`, `bad_signature`, `unsupported_version`, `malformed_payload`, `wrong_app`, `expired`, `hwid_mismatch`. `LoginFromFile()` reports them through `onFailure("offline_login_failed", ex)` and returns `false`; it never calls `Environment.Exit`.
 
@@ -402,15 +402,35 @@ client.SelfBan(
 
 ## How It Works
 
-1. **Activate**: `Login` uses `hwidOverride` if provided; otherwise it collects a hardware fingerprint (MAC, CPU, disk serial). It then generates a random nonce and sends everything to the AuthForge API. The server validates the license key, binds the HWID, deducts a credit, and returns a signed payload. The SDK verifies the Ed25519 signature and nonce to prevent replay attacks.
+1. **Activate**: `Login` uses `hwidOverride` if provided; otherwise it derives the HWID from the OS machine id (see [Hardware ID](#hardware-id)). It then generates a random nonce and sends everything to the AuthForge API. The server validates the license key, binds the HWID, deducts a credit, and returns a signed payload. The SDK verifies the Ed25519 signature and nonce to prevent replay attacks.
 
 2. **Background thread**: a background thread wakes at the configured interval. With online check-ins enabled it sends a fresh nonce to `/auth/heartbeat` and verifies the response. Otherwise it re-verifies the stored signature and checks the grace period expiry without network calls.
 
 3. **Crypto**: both `/validate` and `/heartbeat` responses are signed by AuthForge with your app's Ed25519 private key. The SDK verifies every signed `payload` using your configured `publicKey` and rejects tampered responses.
 
+## Hardware ID
+
+The HWID (v2, since 2.0) is
+
+`SHA256("authforge-hwid-v2|" + appId + "|" + machineId)` as lowercase hex,
+
+where `machineId` is the operating system's own machine id, trimmed and lowercased:
+
+| OS | Source |
+| -- | ------ |
+| macOS | `IOPlatformUUID` (`/usr/sbin/ioreg -rd1 -c IOPlatformExpertDevice`) |
+| Linux | `/etc/machine-id`, then `/var/lib/dbus/machine-id` |
+| Windows | `HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid` (64-bit registry view, via `reg.exe /reg:64`) |
+
+These ids survive network changes, renames, disk usage and USB devices. Including the app id means two different apps on the same machine get unrelated HWIDs. Every AuthForge SDK computes the same value for the same app id and machine; `hwid_vectors.json` pins this.
+
+If no valid OS id can be read (for example a container without `/etc/machine-id`), the SDK falls back to `legacy:<the pre-2.0 fingerprint of MAC, CPU and disk serial>` as the machine id. Containers built from one image can also share a baked-in machine id, so for containers prefer `hwidOverride` with an identifier you control.
+
+For non-device identities (for example Telegram users), pass `hwidOverride` such as `tg:<user_id>`.
+
 ## Test Vectors
 
-The `test_vectors.json` file is shared across all SDKs and validates cross-language Ed25519 verification behavior. `offline_license_vectors.json` (generated from a fixed test seed in the Node SDK repo) is the cross-SDK conformance suite for `.authforge` offline license files: good files plus the `bad_signature`, wrong key, `wrong_app`, `expired`, `hwid_mismatch`, `unsupported_version` and `bad_armor` rejects. `self_serve_activation_vectors.json` is the cross-SDK conformance suite for `ActivateOffline()`: mocked `/auth/offline/activate` responses with the expected outcome, written file, error code and classification.
+The `test_vectors.json` file is shared across all SDKs and validates cross-language Ed25519 verification behavior. `offline_license_vectors.json` (generated from a fixed test seed in the Node SDK repo) is the cross-SDK conformance suite for `.authforge` offline license files: good files plus the `bad_signature`, wrong key, `wrong_app`, `expired`, `hwid_mismatch`, `unsupported_version` and `bad_armor` rejects. `self_serve_activation_vectors.json` is the cross-SDK conformance suite for `ActivateOffline()`: mocked `/auth/offline/activate` responses with the expected outcome, written file, error code and classification. `hwid_vectors.json` (generated by `authforge-node/generate_hwid_vectors.mjs`) is the cross-SDK conformance suite for HWID v2: the derivation, machine id normalization, and the `ioreg` / `reg.exe` output parsers.
 
 ## Requirements
 

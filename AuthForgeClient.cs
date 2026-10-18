@@ -785,7 +785,8 @@ namespace AuthForge
             {
                 body["ttlSeconds"] = TtlSeconds.Value;
             }
-            var responseObj = PostJson("/auth/validate", body);
+            // skipFailureOnNetwork: Login() reports a network failure once, as login_failed.
+            var responseObj = PostJson("/auth/validate", body, skipFailureOnNetwork: true);
             var expectedNonce = body.TryGetValue("nonce", out var usedNonce) ? (usedNonce?.ToString() ?? string.Empty) : string.Empty;
             ApplySignedResponse(responseObj, expectedNonce, licenseKey, "validate");
         }

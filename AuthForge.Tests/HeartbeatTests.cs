@@ -208,6 +208,37 @@ public class HeartbeatTests
     }
 
     [Fact]
+    public void Login_NetworkError_IsReportedOnceAsLoginFailed()
+    {
+        using var harness = new Harness($"http://127.0.0.1:{GetFreeTcpPort()}");
+
+        Assert.False(harness.Client.Login("license-key"));
+
+        var (reason, error) = Assert.Single(harness.Failures);
+        Assert.Equal("login_failed", reason);
+        var failure = Assert.IsType<AuthForgeException>(error);
+        Assert.Equal("network_error", failure.Code);
+        Assert.StartsWith("url_error:", failure.Message);
+        Assert.False(harness.Client.IsAuthenticated());
+        Assert.Empty(harness.Exits);
+        Assert.Equal(new[] { TimeSpan.FromSeconds(2) }, harness.Sleeps);
+    }
+
+    [Fact]
+    public void Login_Timeout_IsReportedOnceAsLoginFailed()
+    {
+        using var server = ScriptedServer.Hanging();
+        using var harness = new Harness(server.BaseUrl, requestTimeout: 1);
+
+        Assert.False(harness.Client.Login("license-key"));
+
+        var (reason, error) = Assert.Single(harness.Failures);
+        Assert.Equal("login_failed", reason);
+        Assert.Equal("timeout", Assert.IsType<AuthForgeException>(error).Code);
+        Assert.Equal(2, server.RequestCount);
+    }
+
+    [Fact]
     public void TransientFailureAfterSessionTtl_IsPromotedToSessionExpired()
     {
         using var server = ScriptedServer.Respond((500, FailedBody("system_error")));
@@ -262,6 +293,17 @@ public class HeartbeatTests
     {
         using var server = ScriptedServer.Respond((401, FailedBody("invalid_key")));
         using var harness = new Harness(server.BaseUrl, withOnFailure: false);
+
+        Assert.False(harness.Client.Login("license-key"));
+
+        Assert.Equal(new[] { 1 }, harness.Exits);
+        Assert.Empty(harness.Warnings);
+    }
+
+    [Fact]
+    public void WithoutOnFailure_LoginNetworkError_ExitsOnce()
+    {
+        using var harness = new Harness($"http://127.0.0.1:{GetFreeTcpPort()}", withOnFailure: false);
 
         Assert.False(harness.Client.Login("license-key"));
 

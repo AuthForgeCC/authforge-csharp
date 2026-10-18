@@ -1,6 +1,6 @@
 # Changelog
 
-## 2.0.0 (unreleased)
+## 2.0.0
 
 ### Breaking
 
@@ -8,6 +8,7 @@
 - **Every bound HWID changes once on upgrade.** Online, a device rebinds into a free HWID slot, or the license needs an HWID reset. Offline `.authforge` files bound to a pre-2.0 HWID fail with `hwid_mismatch` and must be re-issued (collect the new HWID with `CreateActivationRequest()`).
 - HWIDs are now identical across all AuthForge SDKs for the same app id and machine, and different between apps on the same machine. Containers without a unique `/etc/machine-id` should pass `hwidOverride`.
 - `hwidOverride` behaves as before.
+- **`Login()` fires `onFailure` once on a network failure.** When `/auth/validate` is still unreachable after the network retry, `Login()` now calls `onFailure("login_failed", ex)` once, where `ex` is an `AuthForgeException` with `Code` `network_error` or `timeout`, and returns `false`. Previously it called `onFailure("network_error", ex)` and then `onFailure("login_failed", ex)`. Without an `onFailure` callback the process now exits on `login_failed` instead of `network_error`. This matches check-ins (1.4.0) and the C++ SDK. Callers that reacted to the `network_error` reason should check `reason == "login_failed"` and `ex.Code` instead.
 
 ### Added
 

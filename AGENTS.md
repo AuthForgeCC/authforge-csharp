@@ -150,7 +150,7 @@ Background check failures call `onFailure("heartbeat_failed", ex)` with `ex` an 
 - `hwid_mismatch` on a check-in: this HWID is no longer bound to the license (for example after an HWID reset in the dashboard).
 - `blocked` on a check-in: the HWID or IP is blacklisted, or not on the app's whitelist.
 - `unexpected_response`: the failed body was not a well-formed verdict (`{"status":"failed","error":"<code>"}`), e.g. a proxy answered; the message carries the raw `status` / `error`.
-- Heartbeat network failures are reported once (`heartbeat_failed` with `network_error` / `timeout`), not also as `network_error`.
+- Login and heartbeat network failures are reported once (`login_failed` / `heartbeat_failed` with `network_error` / `timeout`), not also as `network_error`.
 - Transient failures keep checking in only if `onFailure` returns; without a callback a transient failure prints a one-line stderr warning and check-ins continue, and any other failure calls `Environment.Exit(1)`.
 - Thread safety: `onFailure` for `heartbeat_failed` runs on the heartbeat thread with no SDK lock held. Calling `Logout()` / `IsAuthenticated()` (or `Login()`) from it is safe; `Logout()` never waits for the thread. A late check-in response after `Logout()` / `Login()` is discarded.
 
@@ -239,7 +239,7 @@ if (!(File.Exists(licensePath) && client.LoginFromFile(licensePath)))
 
 ### Custom error handling
 
-Reasons passed to `onFailure` include `login_failed` and `heartbeat_failed`. For `login_failed`, a server rejection surfaces as `ArgumentException` whose message is the server error code (e.g. `invalid_key`); network and HTTP errors are `AuthForgeException` (`network_error`, `timeout`, `http_error_<status>`). For `heartbeat_failed` it is always an `AuthForgeException` (see [Failure Handling](#failure-handling)).
+Reasons passed to `onFailure` include `login_failed` and `heartbeat_failed`. For `login_failed`, a server rejection surfaces as `ArgumentException` whose message is the server error code (e.g. `invalid_key`); network and HTTP errors are `AuthForgeException` (`network_error`, `timeout`, `http_error_<status>`). A network failure is reported once, as `login_failed`, not also as `network_error`. For `heartbeat_failed` it is always an `AuthForgeException` (see [Failure Handling](#failure-handling)).
 
 ```csharp
 onFailure: (reason, ex) =>

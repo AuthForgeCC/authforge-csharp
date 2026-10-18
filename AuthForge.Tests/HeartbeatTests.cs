@@ -311,6 +311,54 @@ public class HeartbeatTests
         Assert.Empty(harness.Warnings);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void SelfBan_NetworkError_Throws_And_Never_Calls_OnFailure(bool withSession)
+    {
+        using var harness = new Harness($"http://127.0.0.1:{GetFreeTcpPort()}");
+
+        var ex = Assert.Throws<AuthForgeException>(() => withSession
+            ? harness.Client.SelfBan(sessionToken: "session-token")
+            : harness.Client.SelfBan(licenseKey: "license-key"));
+
+        Assert.Equal("network_error", ex.Code);
+        Assert.StartsWith("url_error:", ex.Message);
+        Assert.Empty(harness.Failures);
+        Assert.Empty(harness.Exits);
+        Assert.Equal(new[] { TimeSpan.FromSeconds(2) }, harness.Sleeps);
+    }
+
+    [Fact]
+    public void SelfBan_Timeout_Throws_And_Never_Calls_OnFailure()
+    {
+        using var server = ScriptedServer.Hanging();
+        using var harness = new Harness(server.BaseUrl, requestTimeout: 1);
+
+        var ex = Assert.Throws<AuthForgeException>(() => harness.Client.SelfBan(licenseKey: "license-key"));
+
+        Assert.Equal("timeout", ex.Code);
+        Assert.Equal(2, server.RequestCount);
+        Assert.Empty(harness.Failures);
+        Assert.Empty(harness.Exits);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void WithoutOnFailure_SelfBanNetworkError_ThrowsAndNeverExits(bool withSession)
+    {
+        using var harness = new Harness($"http://127.0.0.1:{GetFreeTcpPort()}", withOnFailure: false);
+
+        var ex = Assert.Throws<AuthForgeException>(() => withSession
+            ? harness.Client.SelfBan(sessionToken: "session-token")
+            : harness.Client.SelfBan(licenseKey: "license-key"));
+
+        Assert.Equal("network_error", ex.Code);
+        Assert.Empty(harness.Exits);
+        Assert.Empty(harness.Warnings);
+    }
+
     [Fact]
     public void SuccessAfterTransientFailure_RefreshesSession()
     {

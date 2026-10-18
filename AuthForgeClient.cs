@@ -434,7 +434,7 @@ namespace AuthForge
                     body["ttlSeconds"] = TtlSeconds.Value;
                 }
 
-                var responseObj = PostJson("/auth/validate", body, skipFailureOnNetwork: true);
+                var responseObj = PostJson("/auth/validate", body);
                 var expectedNonce = body.TryGetValue("nonce", out var usedNonce) ? (usedNonce?.ToString() ?? string.Empty) : string.Empty;
                 var parsed = ParseSignedValidateResponse(responseObj, expectedNonce);
                 var sessionData = ConvertToObjectMap(parsed.PayloadJson);
@@ -696,7 +696,7 @@ namespace AuthForge
                 ["nonce"] = GenerateNonce(),
                 ["hwid"] = hwid,
             };
-            var responseObj = PostJson("/auth/heartbeat", body, skipFailureOnNetwork: true);
+            var responseObj = PostJson("/auth/heartbeat", body);
             responseObj.TryGetValue("status", out var statusElement);
             if (!IsSuccessStatus(statusElement))
             {
@@ -785,8 +785,8 @@ namespace AuthForge
             {
                 body["ttlSeconds"] = TtlSeconds.Value;
             }
-            // skipFailureOnNetwork: Login() reports a network failure once, as login_failed.
-            var responseObj = PostJson("/auth/validate", body, skipFailureOnNetwork: true);
+            // A network failure throws here; Login() reports it once, as login_failed.
+            var responseObj = PostJson("/auth/validate", body);
             var expectedNonce = body.TryGetValue("nonce", out var usedNonce) ? (usedNonce?.ToString() ?? string.Empty) : string.Empty;
             ApplySignedResponse(responseObj, expectedNonce, licenseKey, "validate");
         }
@@ -950,7 +950,7 @@ namespace AuthForge
             }
         }
 
-        private Dictionary<string, JsonElement> PostJson(string path, Dictionary<string, object?> data, bool skipFailureOnNetwork = false)
+        private Dictionary<string, JsonElement> PostJson(string path, Dictionary<string, object?> data)
         {
             var url = $"{ApiBaseUrl}{path}";
             var body = new Dictionary<string, object?>(data, StringComparer.Ordinal);
@@ -1011,10 +1011,6 @@ namespace AuthForge
                         networkRetried = true;
                         SleepFn(TimeSpan.FromSeconds(2));
                         continue;
-                    }
-                    if (!skipFailureOnNetwork)
-                    {
-                        Fail("network_error", ex);
                     }
                     var code = ex is TaskCanceledException ? "timeout" : "network_error";
                     throw new AuthForgeException(code, $"url_error: {ex.Message}", ex);

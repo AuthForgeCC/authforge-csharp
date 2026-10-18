@@ -283,7 +283,7 @@ A desktop app running 6h/day with online check-ins at a 15-minute interval burns
 |---|---|---|
 | `Login(string licenseKey)` | `bool` | Activates online and stores the signed session (`sessionToken`, `expiresIn`, `appVariables`, `licenseVariables`) |
 | `ValidateLicense(string licenseKey)` | `ValidateLicenseResult` | Same `/auth/validate` + signatures as `Login`; does not update client session or start the background thread; **never** calls `onFailure` or `Environment.Exit` |
-| `SelfBan(...)` | `Dictionary<string, object?>` | Requests `/auth/selfban` to blacklist HWID/IP and optionally revoke (session-authenticated only) |
+| `SelfBan(...)` | `Dictionary<string, object?>` | Requests `/auth/selfban` to blacklist HWID/IP and optionally revoke (session-authenticated only); throws on failure, including network failures; never calls `onFailure` or `Environment.Exit` |
 | `LoginFromFile(string pathOrText)` | `bool` | Authorizes from an offline `.authforge` file with no network; never starts the background thread; failures go to `onFailure("offline_login_failed", …)` |
 | `ActivateOffline(string licenseKey, string? path = null)` | `bool` | Self-serve offline activation: one online call returns a lifetime HWID-bound `.authforge` file, verified locally, saved atomically to `path` (optional), then an offline session as after `LoginFromFile`. Needs the App Secret; throws `AuthForgeException` on failure; never calls `onFailure` or `Environment.Exit` |
 | `VerifyLicenseFile(string pathOrText, DateTimeOffset? now = null)` | `VerifyLicenseFileResult` | Verifies a `.authforge` file with this client's app id / keys / HWID without changing state |
@@ -304,6 +304,8 @@ If authentication fails, the SDK calls your `onFailure` callback if one is provi
 A failed `Login()` calls `onFailure("login_failed", ex)` once and returns `false`. A server rejection arrives as an `ArgumentException` whose message is the server error code (e.g. `invalid_key`); a network failure (after the retry) arrives as an `AuthForgeException` with `Code` `network_error` or `timeout`.
 
 **`ValidateLicense()`** returns a result object instead; it does not invoke `onFailure` or exit for validate/network failures.
+
+**`SelfBan()`** throws instead: a server rejection as an `ArgumentException` whose message is the server error code, a network failure (after the retry) as an `AuthForgeException` with `Code` `network_error` or `timeout`. It never calls `onFailure` or `Environment.Exit`.
 
 Recognized server errors:
 `invalid_app`, `invalid_key`, `expired`, `revoked`, `hwid_mismatch`, `no_credits`, `app_burn_cap_reached`, `blocked`, `rate_limited`, `replay_detected`, `app_disabled`, `session_expired`, `revoke_requires_session`, `bad_request`, `malformed_request`, `demo_quota_exceeded`, `server_error`, `system_error`, and for `ActivateOffline()` `offline_activation_disabled`, `offline_activation_requires_perpetual`, `offline_activation_requires_seats`, `offline_activation_limit_reached`. Codes added to the server later are passed through unchanged.
@@ -401,6 +403,7 @@ client.SelfBan(
 - Falls back to pre-session mode with `licenseKey` + nonce + app secret.
 - In pre-session mode, revoke is forced off client-side to avoid unsafe key revocations.
 - Not available after `LoginFromFile()`: offline sessions have no server session, so `SelfBan()` with no explicit `licenseKey` / `sessionToken` throws `ArgumentException("offline_session")` without contacting the server.
+- Failures throw: a server rejection as `ArgumentException(<server error code>)`, a network failure as `AuthForgeException` (`network_error` / `timeout`). `SelfBan()` never calls `onFailure` or `Environment.Exit`, even without a callback.
 
 ## How It Works
 

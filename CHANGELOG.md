@@ -9,6 +9,7 @@
 - HWIDs are now identical across all AuthForge SDKs for the same app id and machine, and different between apps on the same machine. Containers without a unique `/etc/machine-id` should pass `hwidOverride`.
 - `hwidOverride` behaves as before.
 - **`Login()` fires `onFailure` once on a network failure.** When `/auth/validate` is still unreachable after the network retry, `Login()` now calls `onFailure("login_failed", ex)` once, where `ex` is an `AuthForgeException` with `Code` `network_error` or `timeout`, and returns `false`. Previously it called `onFailure("network_error", ex)` and then `onFailure("login_failed", ex)`. Without an `onFailure` callback the process now exits on `login_failed` instead of `network_error`. This matches check-ins (1.4.0) and the C++ SDK. Callers that reacted to the `network_error` reason should check `reason == "login_failed"` and `ex.Code` instead.
+- **`SelfBan()` reports a network failure once, by throwing.** When `/auth/selfban` is still unreachable after the network retry, `SelfBan()` throws an `AuthForgeException` with `Code` `network_error` or `timeout` and nothing else. Previously it also called `onFailure("network_error", ex)` first, or `Environment.Exit(1)` without a callback, so an anti-tamper self-ban during an outage could kill the process. `SelfBan()` now never calls `onFailure` or `Environment.Exit`, matching `ActivateOffline()`; server rejections still throw `ArgumentException` as before. With this, `network_error` is no longer passed to `onFailure` as a reason by any API.
 
 ### Added
 

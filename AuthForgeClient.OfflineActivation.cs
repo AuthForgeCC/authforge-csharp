@@ -99,9 +99,9 @@ namespace AuthForge
             Dictionary<string, JsonElement> responseObj;
             try
             {
-                // skipFailureOnNetwork: errors are thrown to the caller, never
-                // routed to OnFailure / Environment.Exit.
-                responseObj = PostJson(OfflineActivatePath, body, skipFailureOnNetwork: true);
+                // Errors are thrown to the caller, never routed to
+                // OnFailure / Environment.Exit.
+                responseObj = PostJson(OfflineActivatePath, body);
             }
             catch (ArgumentException ex)
             {

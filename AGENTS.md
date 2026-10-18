@@ -76,7 +76,7 @@ This activates once online and then runs through the grace period with no furthe
 | `onlineHeartbeat` | `bool` | no | `false` | `false`: after activation, run through the grace period locally (no network). `true`: periodic online check-ins via `/auth/heartbeat` for fast revocation and concurrent-use detection |
 | `heartbeatInterval` | `int` | no | `900` | Seconds between background checks (minimum `10`; with online check-ins, revocations apply on the next check-in) |
 | `apiBaseUrl` | `string` | no | `https://auth.authforge.cc` | API base URL |
-| `onFailure` | `Action<string, Exception?>?` | no | `null` | Called on login/heartbeat failure (not used by `ValidateLicense`). If null, a transient background check failure prints a one-line warning to stderr and check-ins continue; any other failure calls `Environment.Exit(1)` |
+| `onFailure` | `Action<string, Exception?>?` | no | `null` | Called on login/heartbeat failure (not used by `ValidateLicense`, `SelfBan` or `ActivateOffline`). If null, a transient background check failure prints a one-line warning to stderr and check-ins continue; any other failure calls `Environment.Exit(1)` |
 | `requestTimeout` | `int` | no | `15` | HTTP timeout (seconds) |
 | `ttlSeconds` | `int?` | no | `null` (server default: 86400, 24h) | Requested grace period duration in seconds (the session token lifetime). Server clamps to `[3600, 604800]` (1h to 7d); preserved across online check-in refreshes. |
 | `hwidOverride` | `string?` | no | `null` | Optional custom HWID/subject string. When set to a non-empty value (for example `tg:123456789`), the SDK sends it instead of deriving the HWID from the OS machine id. |
@@ -114,6 +114,7 @@ new AuthForgeClient(appId, appSecret, publicKey, onlineHeartbeat: true);
 |--------|---------|-------------|
 | `Login(string licenseKey)` | `bool` | Activates online, verifies signatures, starts the background thread |
 | `ValidateLicense(string licenseKey)` | `ValidateLicenseResult` | Same validate + signatures as `Login`; no session persistence or background thread; **never** calls `onFailure` or `Environment.Exit` |
+| `SelfBan(...)` | `Dictionary<string, object?>` | Requests `/auth/selfban` to blacklist HWID/IP and optionally revoke. Failures throw (server rejection -> `ArgumentException(<server error code>)`; network -> `AuthForgeException` `network_error` / `timeout`); **never** calls `onFailure` or `Environment.Exit` |
 | `LoginFromFile(string pathOrText)` | `bool` | Offline mode: verifies a `.authforge` file locally (no network), authenticates the client, never starts the background thread. Failures -> `onFailure("offline_login_failed", ex)` + `false`; never `Environment.Exit` |
 | `ActivateOffline(string licenseKey, string? path = null)` | `bool` | Self-serve offline activation: one online call returns a lifetime HWID-bound `.authforge` file; verified locally before anything is written, saved atomically to `path` (optional, parent dirs created), then an offline session exactly as after `LoginFromFile`. Requires the App Secret (`ArgumentException` without it). Failures throw `AuthForgeException`; never calls `onFailure` or `Environment.Exit`; a failure authenticates nothing and leaves an existing session as it was |
 | `VerifyLicenseFile(string pathOrText, DateTimeOffset? now = null)` | `VerifyLicenseFileResult` | Same offline checks without changing client state |
@@ -150,7 +151,8 @@ Background check failures call `onFailure("heartbeat_failed", ex)` with `ex` an 
 - `hwid_mismatch` on a check-in: this HWID is no longer bound to the license (for example after an HWID reset in the dashboard).
 - `blocked` on a check-in: the HWID or IP is blacklisted, or not on the app's whitelist.
 - `unexpected_response`: the failed body was not a well-formed verdict (`{"status":"failed","error":"<code>"}`), e.g. a proxy answered; the message carries the raw `status` / `error`.
-- Login and heartbeat network failures are reported once (`login_failed` / `heartbeat_failed` with `network_error` / `timeout`), not also as `network_error`.
+- Login and heartbeat network failures are reported once (`login_failed` / `heartbeat_failed` with `network_error` / `timeout`), not also as `network_error`. `network_error` is never an `onFailure` reason.
+- `SelfBan()` failures, including network failures, only throw; it never calls `onFailure` or `Environment.Exit`.
 - Transient failures keep checking in only if `onFailure` returns; without a callback a transient failure prints a one-line stderr warning and check-ins continue, and any other failure calls `Environment.Exit(1)`.
 - Thread safety: `onFailure` for `heartbeat_failed` runs on the heartbeat thread with no SDK lock held. Calling `Logout()` / `IsAuthenticated()` (or `Login()`) from it is safe; `Logout()` never waits for the thread. A late check-in response after `Logout()` / `Login()` is discarded.
 

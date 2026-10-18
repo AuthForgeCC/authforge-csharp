@@ -9,7 +9,7 @@
     <PackageId>AuthForge</PackageId>
     <Version>2.0.0</Version>
     <Authors>AuthForge</Authors>
-    <Description>Official AuthForge SDK for .NET â€” credit-based license key authentication with Ed25519-verified responses.</Description>
+    <Description>Official AuthForge SDK for .NET — credit-based license key authentication with Ed25519-verified responses.</Description>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageProjectUrl>https://authforge.cc</PackageProjectUrl>
     <RepositoryUrl>https://github.com/AuthForgeCC/authforge-csharp</RepositoryUrl>

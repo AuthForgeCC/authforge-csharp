@@ -15,6 +15,10 @@
 
 - Tests against the shared cross-SDK conformance vectors `hwid_vectors.json` (derivation, normalization, `ioreg` and `reg.exe` parsers), plus a live check on macOS.
 
+### Fixes
+
+- The NuGet package description showed a mangled em dash (`â€”`).
+
 ## 1.5.0
 
 ### Features

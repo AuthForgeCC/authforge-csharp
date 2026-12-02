@@ -32,6 +32,9 @@ namespace AuthForge
     public sealed partial class AuthForgeClient
     {
         private const string DefaultApiBaseUrl = "https://auth.authforge.cc";
+        // Sent on every API request so the server can tell SDK builds apart.
+        internal const string SdkHeaderName = "X-AuthForge-SDK";
+        internal const string SdkHeaderValue = "authforge-" + ActivationRequestSdkTag;
         private static readonly JsonSerializerOptions CompactJsonOptions = new JsonSerializerOptions
         {
             Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
@@ -336,6 +339,7 @@ namespace AuthForge
             {
                 Timeout = TimeSpan.FromSeconds(RequestTimeout),
             };
+            _httpClient.DefaultRequestHeaders.TryAddWithoutValidation(SdkHeaderName, SdkHeaderValue);
             var verifyKeys = new List<Ed25519PublicKeyParameters>(keyList.Count);
             foreach (var key in keyList)
             {
@@ -436,7 +440,7 @@ namespace AuthForge
 
                 var responseObj = PostJson("/auth/validate", body);
                 var expectedNonce = body.TryGetValue("nonce", out var usedNonce) ? (usedNonce?.ToString() ?? string.Empty) : string.Empty;
-                var parsed = ParseSignedValidateResponse(responseObj, expectedNonce);
+                var parsed = ParseSignedValidateResponse(responseObj, expectedNonce, _hwid, licenseKey);
                 var sessionData = ConvertToObjectMap(parsed.PayloadJson);
                 var appVars = parsed.PayloadJson.TryGetValue("appVariables", out var appVarsElement)
                     ? ConvertJsonElementObject(appVarsElement)
@@ -788,7 +792,7 @@ namespace AuthForge
             // A network failure throws here; Login() reports it once, as login_failed.
             var responseObj = PostJson("/auth/validate", body);
             var expectedNonce = body.TryGetValue("nonce", out var usedNonce) ? (usedNonce?.ToString() ?? string.Empty) : string.Empty;
-            ApplySignedResponse(responseObj, expectedNonce, licenseKey, "validate");
+            ApplySignedResponse(responseObj, expectedNonce, licenseKey, "validate", sentHwid: _hwid);
         }
 
         private sealed class ParsedValidateSession
@@ -809,7 +813,9 @@ namespace AuthForge
 
         private ParsedValidateSession ParseSignedValidateResponse(
             Dictionary<string, JsonElement> responseObj,
-            string expectedNonce)
+            string expectedNonce,
+            string? sentHwid = null,
+            string? sentLicenseKey = null)
         {
             responseObj.TryGetValue("status", out var statusElement);
             if (!IsSuccessStatus(statusElement))
@@ -830,6 +836,8 @@ namespace AuthForge
             }
 
             VerifySignature(rawPayloadB64, signature);
+            RequireRequestEcho(payloadJson, "hwid", sentHwid);
+            RequireRequestEcho(payloadJson, "licenseKey", sentLicenseKey);
 
             var sessionToken = payloadJson.TryGetValue("sessionToken", out var sessionTokenElement)
                 ? (sessionTokenElement.ToString() ?? string.Empty).Trim()
@@ -901,6 +909,31 @@ namespace AuthForge
         }
 
         /// <summary>
+        /// The server signs the <c>hwid</c> and <c>licenseKey</c> of the request it
+        /// answered. A validly signed response issued for another device or license
+        /// (for example relayed by a proxy) is refused like a bad signature. Payloads
+        /// without the field (older servers, check-ins) are not checked.
+        /// </summary>
+        private static void RequireRequestEcho(Dictionary<string, JsonElement> payloadJson, string field, string? sent)
+        {
+            if (sent is null
+                || !payloadJson.TryGetValue(field, out var echoed)
+                || echoed.ValueKind != JsonValueKind.String)
+            {
+                return;
+            }
+
+            if (!string.Equals(echoed.GetString(), sent, StringComparison.Ordinal))
+            {
+                // Message stays the bare code, as for a failed signature check;
+                // the explanation travels as the inner exception.
+                throw new ArgumentException(
+                    "signature_mismatch",
+                    new InvalidOperationException("signed response is for a different device or license"));
+            }
+        }
+
+        /// <summary>
         /// Stores a verified session. With <paramref name="expectedGeneration"/>
         /// (heartbeat refresh) the write is skipped if the session was logged out
         /// or replaced since the request started; without it (validate) a new
@@ -911,9 +944,10 @@ namespace AuthForge
             string expectedNonce,
             string? licenseKey,
             string context,
-            int? expectedGeneration = null)
+            int? expectedGeneration = null,
+            string? sentHwid = null)
         {
-            var parsed = ParseSignedValidateResponse(responseObj, expectedNonce);
+            var parsed = ParseSignedValidateResponse(responseObj, expectedNonce, sentHwid, licenseKey);
             _ = context;
 
             lock (_lock)
@@ -939,12 +973,19 @@ namespace AuthForge
                 _signature = parsed.Signature;
                 _keyId = parsed.KeyId;
                 _sessionData = ConvertToObjectMap(parsed.PayloadJson);
-                _appVariables = parsed.PayloadJson.TryGetValue("appVariables", out var appVarsElement)
-                    ? ConvertJsonElementObject(appVarsElement)
-                    : null;
-                _licenseVariables = parsed.PayloadJson.TryGetValue("licenseVariables", out var licenseVarsElement)
-                    ? ConvertJsonElementObject(licenseVarsElement)
-                    : null;
+                // Check-in responses carry no variables: a refresh keeps the ones from
+                // login unless the payload sends a new set. A login always replaces them.
+                var isRefresh = expectedGeneration is not null;
+                var hasAppVariables = parsed.PayloadJson.TryGetValue("appVariables", out var appVarsElement);
+                if (hasAppVariables || !isRefresh)
+                {
+                    _appVariables = hasAppVariables ? ConvertJsonElementObject(appVarsElement) : null;
+                }
+                var hasLicenseVariables = parsed.PayloadJson.TryGetValue("licenseVariables", out var licenseVarsElement);
+                if (hasLicenseVariables || !isRefresh)
+                {
+                    _licenseVariables = hasLicenseVariables ? ConvertJsonElementObject(licenseVarsElement) : null;
+                }
                 _authenticated = true;
                 _sessionKind = SessionKind.Online;
             }

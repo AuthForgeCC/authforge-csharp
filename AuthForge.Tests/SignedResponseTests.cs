@@ -1,0 +1,475 @@
+using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using Org.BouncyCastle.Crypto.Parameters;
+using Org.BouncyCastle.Crypto.Signers;
+using Xunit;
+
+namespace AuthForge.Tests;
+
+/// <summary>
+/// Tests against a fake API that signs its responses like the real one: the
+/// validate payload echoes the request's <c>nonce</c>, <c>hwid</c> and
+/// <c>licenseKey</c>; the heartbeat payload echoes only the nonce. Payloads are
+/// signed with a test-only key, so the shared vector files are not involved.
+/// </summary>
+[Collection(TestNonceCollection.Name)]
+public class SignedResponseTests
+{
+    private const string LicenseKey = "AF-TEST-1111-2222";
+    private static readonly Ed25519PrivateKeyParameters SigningKey =
+        new(Enumerable.Range(1, 32).Select(i => (byte)i).ToArray(), 0);
+    private static readonly string PublicKey = Convert.ToBase64String(SigningKey.GeneratePublicKey().GetEncoded());
+
+    [Fact]
+    public void Heartbeat_WithVariables_ReplacesOnlyTheOnesItSends()
+    {
+        using var api = new FakeApi(request => request.Path == "/auth/heartbeat"
+            ? Signed(HeartbeatPayload(request, p => p["licenseVariables"] = new Dictionary<string, object?> { ["plan"] = "team" }))
+            : Signed(ValidatePayload(request, WithVariables)));
+        using var harness = new Harness(api.BaseUrl);
+
+        Assert.True(harness.Client.Login(LicenseKey));
+        Assert.True(harness.Client.HeartbeatTick());
+
+        Assert.Empty(harness.Failures);
+        Assert.Equal("team", harness.Client.GetLicenseVariables()!["plan"]!.ToString());
+        Assert.Equal("pro", harness.Client.GetAppVariables()!["tier"]!.ToString());
+    }
+
+    [Fact]
+    public void Login_WithoutVariables_ClearsTheOnesFromAnEarlierLogin()
+    {
+        var sendVariables = true;
+        using var api = new FakeApi(request => Signed(ValidatePayload(request, sendVariables ? WithVariables : null)));
+        using var harness = new Harness(api.BaseUrl);
+
+        Assert.True(harness.Client.Login(LicenseKey));
+        Assert.NotNull(harness.Client.GetAppVariables());
+        Assert.NotNull(harness.Client.GetLicenseVariables());
+
+        sendVariables = false;
+        Assert.True(harness.Client.Login(LicenseKey));
+
+        Assert.Null(harness.Client.GetAppVariables());
+        Assert.Null(harness.Client.GetLicenseVariables());
+    }
+
+    [Theory]
+    [InlineData("test-hwid")]
+    [InlineData("tg:123456789")]
+    [InlineData(null)]
+    public void Validate_AcceptsResponseForItsOwnHwidAndLicenseKey(string? hwidOverride)
+    {
+        using var api = new FakeApi(request => Signed(ValidatePayload(request)));
+        using var harness = new Harness(api.BaseUrl, hwidOverride);
+
+        Assert.True(harness.Client.ValidateLicense(LicenseKey).Valid);
+        Assert.True(harness.Client.Login(LicenseKey));
+
+        Assert.Empty(harness.Failures);
+        Assert.True(harness.Client.IsAuthenticated());
+        var session = harness.Client.GetSessionData()!;
+        Assert.Equal(harness.Client.GetHwid(), session["hwid"]!.ToString());
+        Assert.Equal(LicenseKey, session["licenseKey"]!.ToString());
+        if (hwidOverride is not null)
+        {
+            Assert.Equal(hwidOverride, harness.Client.GetHwid());
+        }
+    }
+
+    [Theory]
+    [InlineData("hwid", "someone-elses-hwid")]
+    [InlineData("hwid", "TEST-HWID")]
+    [InlineData("hwid", "test-hwid ")]
+    [InlineData("hwid", "")]
+    [InlineData("licenseKey", "AF-OTHER-3333-4444")]
+    [InlineData("licenseKey", "af-test-1111-2222")]
+    public void Validate_RejectsResponseSignedForAnotherHwidOrLicenseKey(string field, string signedValue)
+    {
+        // Correctly signed, correct nonce: only the echoed field differs from the request.
+        using var api = new FakeApi(request => Signed(ValidatePayload(request, p => p[field] = signedValue)));
+        using var harness = new Harness(api.BaseUrl);
+
+        var result = harness.Client.ValidateLicense(LicenseKey);
+        Assert.False(result.Valid);
+        Assert.Equal("signature_mismatch", result.ErrorCode);
+        AssertBindingFailure(result.Error);
+
+        Assert.False(harness.Client.Login(LicenseKey));
+        var (reason, error) = Assert.Single(harness.Failures);
+        Assert.Equal("login_failed", reason);
+        AssertBindingFailure(error);
+        Assert.False(harness.Client.IsAuthenticated());
+        Assert.Null(harness.Client.GetSessionKind());
+        Assert.Null(harness.Client.GetSessionData());
+        Assert.Empty(harness.Exits);
+        Assert.Equal(2, api.Requests.Count);
+    }
+
+    [Fact]
+    public void Validate_RejectedResponse_LeavesAnExistingSessionUntouched()
+    {
+        var relay = false;
+        using var api = new FakeApi(request => Signed(ValidatePayload(request, p =>
+        {
+            if (relay)
+            {
+                p["hwid"] = "someone-elses-hwid";
+            }
+        })));
+        using var harness = new Harness(api.BaseUrl);
+        Assert.True(harness.Client.Login(LicenseKey));
+        var tokenBefore = harness.Client.GetSessionData()!["sessionToken"]!.ToString();
+
+        relay = true;
+        Assert.False(harness.Client.Login(LicenseKey));
+
+        Assert.True(harness.Client.IsAuthenticated());
+        Assert.Equal(tokenBefore, harness.Client.GetSessionData()!["sessionToken"]!.ToString());
+    }
+
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void Validate_AcceptsPayloadWithoutHwidOrLicenseKey(bool dropHwid, bool dropLicenseKey)
+    {
+        using var api = new FakeApi(request => Signed(ValidatePayload(request, p =>
+        {
+            if (dropHwid)
+            {
+                p.Remove("hwid");
+            }
+            if (dropLicenseKey)
+            {
+                p.Remove("licenseKey");
+            }
+        })));
+        using var harness = new Harness(api.BaseUrl);
+
+        Assert.True(harness.Client.ValidateLicense(LicenseKey).Valid);
+        Assert.True(harness.Client.Login(LicenseKey));
+        Assert.Empty(harness.Failures);
+        Assert.True(harness.Client.IsAuthenticated());
+    }
+
+    [Fact]
+    public void Validate_IgnoresEchoFieldsThatAreNotStrings()
+    {
+        using var api = new FakeApi(request => Signed(ValidatePayload(request, p =>
+        {
+            p["hwid"] = null;
+            p["licenseKey"] = 42;
+        })));
+        using var harness = new Harness(api.BaseUrl);
+
+        Assert.True(harness.Client.Login(LicenseKey));
+        Assert.Empty(harness.Failures);
+    }
+
+    [Fact]
+    public void Heartbeat_WithoutHwidOrLicenseKey_IsAccepted()
+    {
+        using var api = new FakeApi(request => request.Path == "/auth/heartbeat"
+            ? Signed(HeartbeatPayload(request))
+            : Signed(ValidatePayload(request)));
+        using var harness = new Harness(api.BaseUrl);
+
+        Assert.True(harness.Client.Login(LicenseKey));
+        Assert.True(harness.Client.HeartbeatTick());
+
+        Assert.Empty(harness.Failures);
+        Assert.True(harness.Client.IsAuthenticated());
+        Assert.Equal("session.heartbeat.token", harness.Client.GetSessionData()!["sessionToken"]!.ToString());
+    }
+
+    [Fact]
+    public void SdkHeaderValue_MatchesCsprojVersion()
+    {
+        string name = AuthForgeClient.SdkHeaderName;
+        string value = AuthForgeClient.SdkHeaderValue;
+        Assert.Equal("X-AuthForge-SDK", name);
+        Assert.Equal("authforge-csharp/" + CsprojVersion(), value);
+    }
+
+    [Fact]
+    public void EveryRequest_SendsTheSdkHeader()
+    {
+        var rateLimitValidateOnce = true;
+        using var api = new FakeApi(request =>
+        {
+            switch (request.Path)
+            {
+                case "/auth/validate":
+                    if (rateLimitValidateOnce)
+                    {
+                        // The retry must carry the header too.
+                        rateLimitValidateOnce = false;
+                        return (429, "{\"status\":\"failed\",\"error\":\"rate_limited\"}");
+                    }
+                    return Signed(ValidatePayload(request));
+                case "/auth/heartbeat":
+                    return Signed(HeartbeatPayload(request));
+                case "/auth/selfban":
+                    return (200, "{\"status\":\"ok\"}");
+                default:
+                    return (403, "{\"status\":\"failed\",\"error\":\"offline_activation_disabled\"}");
+            }
+        });
+        using var harness = new Harness(api.BaseUrl);
+        var client = harness.Client;
+
+        Assert.True(client.ValidateLicense(LicenseKey).Valid);
+        Assert.True(client.Login(LicenseKey));
+        Assert.True(client.HeartbeatTick());
+        client.SelfBan();
+        client.Logout();
+        client.SelfBan(licenseKey: LicenseKey);
+        Assert.Throws<AuthForgeException>(() => client.ActivateOffline(LicenseKey));
+
+        var requests = api.Requests;
+        Assert.Equal(
+            new[]
+            {
+                "/auth/validate", "/auth/validate", "/auth/validate", "/auth/heartbeat",
+                "/auth/selfban", "/auth/selfban", "/auth/offline/activate",
+            },
+            requests.Select(r => r.Path));
+        Assert.All(requests, r => Assert.Equal("authforge-csharp/" + CsprojVersion(), r.SdkHeader));
+    }
+
+    private static void AssertBindingFailure(Exception? error)
+    {
+        // Same shape as a failed signature check: ArgumentException whose message is the bare code.
+        var failure = Assert.IsType<ArgumentException>(error);
+        Assert.Equal("signature_mismatch", failure.Message);
+        Assert.False(AuthForgeClient.IsTransientError(failure.Message));
+        Assert.NotNull(failure.InnerException);
+        Assert.Equal("signed response is for a different device or license", failure.InnerException!.Message);
+    }
+
+    private static void WithVariables(Dictionary<string, object?> payload)
+    {
+        payload["appVariables"] = new Dictionary<string, object?> { ["tier"] = "pro" };
+        payload["licenseVariables"] = new Dictionary<string, object?> { ["plan"] = "solo" };
+    }
+
+    private static Dictionary<string, object?> ValidatePayload(
+        RecordedRequest request,
+        Action<Dictionary<string, object?>>? mutate = null)
+    {
+        var payload = new Dictionary<string, object?>
+        {
+            ["sessionToken"] = "session.validate.token",
+            ["timestamp"] = "2026-12-01T00:00:00.000Z",
+            ["expiresIn"] = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 3600,
+            ["nonce"] = request.Body["nonce"].GetString(),
+            ["requestId"] = "req-validate-001",
+            ["hwid"] = request.Body["hwid"].GetString(),
+            ["licenseKey"] = request.Body["licenseKey"].GetString(),
+        };
+        mutate?.Invoke(payload);
+        return payload;
+    }
+
+    private static Dictionary<string, object?> HeartbeatPayload(
+        RecordedRequest request,
+        Action<Dictionary<string, object?>>? mutate = null)
+    {
+        var payload = new Dictionary<string, object?>
+        {
+            ["sessionToken"] = "session.heartbeat.token",
+            ["timestamp"] = "2026-12-01T00:15:00.000Z",
+            ["expiresIn"] = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 3600,
+            ["nonce"] = request.Body["nonce"].GetString(),
+        };
+        mutate?.Invoke(payload);
+        return payload;
+    }
+
+    private static (int Status, string Body) Signed(Dictionary<string, object?> payload)
+    {
+        var payloadB64 = Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(payload));
+        // The signature covers the UTF-8 bytes of the base64 payload string.
+        var message = Encoding.UTF8.GetBytes(payloadB64);
+        var signer = new Ed25519Signer();
+        signer.Init(forSigning: true, SigningKey);
+        signer.BlockUpdate(message, 0, message.Length);
+        var body = JsonSerializer.Serialize(new Dictionary<string, object?>
+        {
+            ["status"] = "success",
+            ["payload"] = payloadB64,
+            ["signature"] = Convert.ToBase64String(signer.GenerateSignature()),
+            ["keyId"] = "signing-key-1",
+        });
+        return (200, body);
+    }
+
+    private static string CsprojVersion()
+    {
+        for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir != null; dir = dir.Parent)
+        {
+            var candidate = Path.Combine(dir.FullName, "AuthForge.csproj");
+            if (File.Exists(candidate))
+            {
+                var match = Regex.Match(File.ReadAllText(candidate), @"<Version>([0-9]+\.[0-9]+\.[0-9]+)</Version>");
+                Assert.True(match.Success, "csproj <Version> not found");
+                return match.Groups[1].Value;
+            }
+        }
+        throw new FileNotFoundException("AuthForge.csproj not found");
+    }
+
+    private sealed class Harness : IDisposable
+    {
+        private readonly object _gate = new();
+        private readonly List<(string Reason, Exception? Error)> _failures = new();
+        private readonly List<int> _exits = new();
+
+        public Harness(string baseUrl, string? hwidOverride = "test-hwid")
+        {
+            Client = new AuthForgeClient(
+                "app-id",
+                "app-secret",
+                PublicKey,
+                onlineHeartbeat: true,
+                heartbeatInterval: 3600,
+                apiBaseUrl: baseUrl,
+                onFailure: (reason, ex) =>
+                {
+                    lock (_gate)
+                    {
+                        _failures.Add((reason, ex));
+                    }
+                },
+                requestTimeout: 5,
+                hwidOverride: hwidOverride);
+            Client.SleepFn = _ => { };
+            Client.ExitFn = code =>
+            {
+                lock (_gate)
+                {
+                    _exits.Add(code);
+                }
+            };
+            Client.WarnFn = _ => { };
+        }
+
+        public AuthForgeClient Client { get; }
+
+        public IReadOnlyList<(string Reason, Exception? Error)> Failures
+        {
+            get { lock (_gate) { return _failures.ToList(); } }
+        }
+
+        public IReadOnlyList<int> Exits
+        {
+            get { lock (_gate) { return _exits.ToList(); } }
+        }
+
+        public void Dispose()
+        {
+            Client.Logout();
+        }
+    }
+
+    private sealed record RecordedRequest(string Path, string? SdkHeader, Dictionary<string, JsonElement> Body);
+
+    private sealed class FakeApi : IDisposable
+    {
+        private readonly HttpListener _listener = new();
+        private readonly Func<RecordedRequest, (int Status, string Body)> _respond;
+        private readonly List<RecordedRequest> _requests = new();
+        private readonly Thread _thread;
+
+        public FakeApi(Func<RecordedRequest, (int Status, string Body)> respond)
+        {
+            _respond = respond;
+            BaseUrl = $"http://127.0.0.1:{GetFreeTcpPort()}";
+            _listener.Prefixes.Add(BaseUrl + "/");
+            _listener.Start();
+            _thread = new Thread(Serve) { IsBackground = true };
+            _thread.Start();
+        }
+
+        public string BaseUrl { get; }
+
+        public IReadOnlyList<RecordedRequest> Requests
+        {
+            get { lock (_requests) { return _requests.ToList(); } }
+        }
+
+        private void Serve()
+        {
+            while (true)
+            {
+                HttpListenerContext context;
+                try
+                {
+                    context = _listener.GetContext();
+                }
+                catch
+                {
+                    return;
+                }
+
+                string raw;
+                using (var reader = new StreamReader(context.Request.InputStream, Encoding.UTF8))
+                {
+                    raw = reader.ReadToEnd();
+                }
+                var body = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+                using (var doc = JsonDocument.Parse(raw))
+                {
+                    foreach (var property in doc.RootElement.EnumerateObject())
+                    {
+                        body[property.Name] = property.Value.Clone();
+                    }
+                }
+
+                var request = new RecordedRequest(
+                    context.Request.Url!.AbsolutePath,
+                    context.Request.Headers[AuthForgeClient.SdkHeaderName],
+                    body);
+                lock (_requests)
+                {
+                    _requests.Add(request);
+                }
+
+                var (status, responseBody) = _respond(request);
+                try
+                {
+                    var buffer = Encoding.UTF8.GetBytes(responseBody);
+                    context.Response.StatusCode = status;
+                    context.Response.ContentType = "application/json";
+                    context.Response.ContentLength64 = buffer.Length;
+                    context.Response.OutputStream.Write(buffer, 0, buffer.Length);
+                    context.Response.Close();
+                }
+                catch (HttpListenerException)
+                {
+                }
+            }
+        }
+
+        public void Dispose()
+        {
+            _listener.Stop();
+            _listener.Close();
+            _thread.Join(TimeSpan.FromSeconds(2));
+        }
+
+        private static int GetFreeTcpPort()
+        {
+            var l = new TcpListener(IPAddress.Loopback, 0);
+            l.Start();
+            var port = ((IPEndPoint)l.LocalEndpoint).Port;
+            l.Stop();
+            return port;
+        }
+    }
+}

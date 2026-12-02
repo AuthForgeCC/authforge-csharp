@@ -67,7 +67,8 @@ namespace AuthForge
         private const string ActivationRequestTyp = "authforge-activation-request";
         private const string BeginActivationRequest = "-----BEGIN AUTHFORGE ACTIVATION REQUEST-----";
         private const string EndActivationRequest = "-----END AUTHFORGE ACTIVATION REQUEST-----";
-        private const string ActivationRequestSdkTag = "csharp/2.0.0";
+        // The one place the SDK version is written in code; must match <Version> in AuthForge.csproj.
+        private const string ActivationRequestSdkTag = "csharp/2.0.1";
         private const int ArmorLineWidth = 64;
         private const int MaxRequestHwid = 256;
         private const int MaxRequestMachineName = 128;

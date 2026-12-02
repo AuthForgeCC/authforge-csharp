@@ -388,6 +388,41 @@ public class HeartbeatTests
     }
 
     [Fact]
+    public void SuccessfulHeartbeat_KeepsVariablesFromLogin()
+    {
+        // As on the real server: the validate payload carries variables, the heartbeat payload does not.
+        var validate = Vectors.Case("validate_success");
+        var heartbeat = Vectors.Case("heartbeat_success");
+        using var server = ScriptedServer.Respond(
+            (200, SuccessBody(validate.Payload, validate.Signature)),
+            (200, SuccessBody(heartbeat.Payload, heartbeat.Signature)));
+        using var harness = new Harness(server.BaseUrl);
+
+        try
+        {
+            AuthForgeClient.TestNonceOverride = "nonce-validate-001";
+            Assert.True(harness.Client.Login("license-key"));
+            Assert.Equal("pro", harness.Client.GetAppVariables()!["tier"]!.ToString());
+            Assert.Equal("us-east-1", harness.Client.GetLicenseVariables()!["region"]!.ToString());
+
+            AuthForgeClient.TestNonceOverride = HeartbeatNonce;
+            Assert.True(harness.Client.HeartbeatTick());
+        }
+        finally
+        {
+            AuthForgeClient.TestNonceOverride = null;
+        }
+
+        Assert.Empty(harness.Failures);
+        Assert.Equal(2, server.RequestCount);
+        // The heartbeat response was applied...
+        Assert.Equal("session.heartbeat.token", GetField(harness.Client, "_sessionToken"));
+        // ...and the variables are still readable.
+        Assert.Equal("pro", harness.Client.GetAppVariables()!["tier"]!.ToString());
+        Assert.Equal("us-east-1", harness.Client.GetLicenseVariables()!["region"]!.ToString());
+    }
+
+    [Fact]
     public void GracePeriodExpiry_IsSessionExpiredAndClearsSession()
     {
         var validate = Vectors.Case("validate_success");

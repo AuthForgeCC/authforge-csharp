@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.0.1
+
+### Fixes
+
+- **App and license variables no longer disappear after the first online check-in.** With `onlineHeartbeat: true`, `GetAppVariables()` and `GetLicenseVariables()` returned `null` from the first successful check-in (15 minutes after `Login()` by default) until the next `Login()`. The check-in response carries no variables and the SDK replaced the stored ones with nothing, so an app that reads a plan, tier or feature flag from a variable silently dropped the user to its default. Affected: apps that enable online check-ins and read variables through the client. The default grace period mode and offline sessions were not affected. Variables from `Login()` are now kept across check-ins; a new `Login()` still replaces them, and clears them when the server sends none. `GetSessionData()` is unchanged: after a check-in it holds the check-in payload, so read variables through `GetAppVariables()` / `GetLicenseVariables()`.
+- **A signed response is only accepted for the device and license that asked for it.** `Login()` and `ValidateLicense()` checked the Ed25519 signature and the nonce, but not that the response was issued for this client's HWID and license key. A response the server had signed for one license and device could therefore be passed to other machines by a proxy sitting between the app and AuthForge, letting one purchased license unlock many machines. The SDK now compares the signed `hwid` and `licenseKey` with the values it sent (including `hwidOverride`) and refuses a response for a different device or license as `signature_mismatch`, exactly as it reports a bad signature: `Login()` returns `false` after `onFailure("login_failed", ex)` with `ex.Message == "signature_mismatch"`, and `ValidateLicense()` returns `ErrorCode == "signature_mismatch"`; `ex.InnerException.Message` says the response was for a different device or license. Affected: every app using online activation. Genuine users see no change: the server echoes both values exactly as sent, and responses without these fields are accepted as before.
+
+### Added
+
+- Every request to the AuthForge API carries `X-AuthForge-SDK: authforge-csharp/<version>`, so AuthForge can tell which SDK versions are in use. Request bodies are unchanged.
+
 ## 2.0.0
 
 ### Breaking

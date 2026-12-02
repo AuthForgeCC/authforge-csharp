@@ -112,7 +112,7 @@ new AuthForgeClient(appId, appSecret, publicKey, onlineHeartbeat: true);
 
 | Method | Returns | Description |
 |--------|---------|-------------|
-| `Login(string licenseKey)` | `bool` | Activates online, verifies signatures, starts the background thread |
+| `Login(string licenseKey)` | `bool` | Activates online, verifies the signature, the nonce and that the signed `hwid` / `licenseKey` are the ones sent (otherwise `signature_mismatch`), starts the background thread |
 | `ValidateLicense(string licenseKey)` | `ValidateLicenseResult` | Same validate + signatures as `Login`; no session persistence or background thread; **never** calls `onFailure` or `Environment.Exit` |
 | `SelfBan(...)` | `Dictionary<string, object?>` | Requests `/auth/selfban` to blacklist HWID/IP and optionally revoke. Failures throw (server rejection -> `ArgumentException(<server error code>)`; network -> `AuthForgeException` `network_error` / `timeout`); **never** calls `onFailure` or `Environment.Exit` |
 | `LoginFromFile(string pathOrText)` | `bool` | Offline mode: verifies a `.authforge` file locally (no network), authenticates the client, never starts the background thread. Failures -> `onFailure("offline_login_failed", ex)` + `false`; never `Environment.Exit` |
@@ -125,8 +125,8 @@ new AuthForgeClient(appId, appSecret, publicKey, onlineHeartbeat: true);
 | `Logout()` | `void` | Stops the background thread and clears session state |
 | `IsAuthenticated()` | `bool` | Whether a session exists |
 | `GetSessionData()` | `Dictionary<string, object?>?` | Decoded payload map |
-| `GetAppVariables()` | `Dictionary<string, object?>?` | App-scoped variables |
-| `GetLicenseVariables()` | `Dictionary<string, object?>?` | License-scoped variables |
+| `GetAppVariables()` | `Dictionary<string, object?>?` | App-scoped variables from `Login()`; kept across online check-ins |
+| `GetLicenseVariables()` | `Dictionary<string, object?>?` | License-scoped variables from `Login()`; kept across online check-ins |
 
 ## Error codes the server can return
 

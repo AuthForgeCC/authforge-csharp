@@ -298,7 +298,7 @@ Billing and limits:
 ## Billing
 
 - **One `Login()` or `ValidateLicense()` call = 1 credit** (one `/auth/validate` debit each).
-- **10 online check-ins on the same session = 1 credit** (debited on every 10th successful heartbeat). In the default mode a process that runs past its session refreshes it with one check-in per session lifetime; with `AutoRenew = false` it makes no request after activation and costs nothing more.
+- **10 online check-ins on the same license = 1 credit** (debited on every 10th successful heartbeat for that license). In the default mode a process that runs past its session refreshes it with one check-in per session lifetime; with `AutoRenew = false` it makes no request after activation and costs nothing more.
 - **1 renewal (`/auth/renew`) = 1 credit**, the price of a login. Only a session that has lapsed is renewed: a check-in answered `session_expired`, or a session whose lifetime ran out during a sleep or an outage.
 - **1 new offline activation (`ActivateOffline()`) = 2 credits**; re-activating the same machine is free. `LoginFromFile()` costs nothing.
 

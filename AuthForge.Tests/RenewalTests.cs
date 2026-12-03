@@ -799,13 +799,16 @@ public class RenewalTests
     }
 
     /// <summary>
-    /// A local HTTP server that answers each request on its own thread (a handler may make
-    /// the client send another request) and records them in arrival order. A status of 0
-    /// (<see cref="Drop"/>) closes the connection without an answer.
+    /// A local HTTP/1.1 server on a plain TCP socket that answers each request on its own
+    /// thread (a handler may make the client send another request) and records them in
+    /// arrival order. A status of 0 (<see cref="Drop"/>) closes the connection after the
+    /// request arrived without a byte of answer, a lost response on every platform:
+    /// HttpListener's Response.Abort() does that only on Windows, while the managed
+    /// listener on Linux and macOS writes the response headers as it closes.
     /// </summary>
     private sealed class FakeApi : IDisposable
     {
-        private readonly HttpListener _listener = new();
+        private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
         private readonly Func<RecordedRequest, (int Status, string Body)> _respond;
         private readonly List<RecordedRequest> _requests = new();
         private readonly Thread _thread;
@@ -813,9 +816,8 @@ public class RenewalTests
         public FakeApi(Func<RecordedRequest, (int Status, string Body)> respond)
         {
             _respond = respond;
-            BaseUrl = $"http://127.0.0.1:{GetFreeTcpPort()}";
-            _listener.Prefixes.Add(BaseUrl + "/");
             _listener.Start();
+            BaseUrl = $"http://127.0.0.1:{((IPEndPoint)_listener.LocalEndpoint).Port}";
             _thread = new Thread(Serve) { IsBackground = true };
             _thread.Start();
         }
@@ -833,79 +835,115 @@ public class RenewalTests
         {
             while (true)
             {
-                HttpListenerContext context;
+                TcpClient client;
                 try
                 {
-                    context = _listener.GetContext();
+                    client = _listener.AcceptTcpClient();
                 }
                 catch
                 {
                     return;
                 }
-                ThreadPool.QueueUserWorkItem(_ => Handle(context));
+                ThreadPool.QueueUserWorkItem(_ => Handle(client));
             }
         }
 
-        private void Handle(HttpListenerContext context)
+        private void Handle(TcpClient client)
         {
-            string raw;
-            using (var reader = new StreamReader(context.Request.InputStream, Encoding.UTF8))
+            using (client)
             {
-                raw = reader.ReadToEnd();
-            }
-            var body = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
-            using (var doc = JsonDocument.Parse(raw))
-            {
-                foreach (var property in doc.RootElement.EnumerateObject())
+                try
                 {
-                    body[property.Name] = property.Value.Clone();
+                    var stream = client.GetStream();
+                    var (path, raw) = ReadRequest(stream);
+                    var body = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+                    using (var doc = JsonDocument.Parse(raw))
+                    {
+                        foreach (var property in doc.RootElement.EnumerateObject())
+                        {
+                            body[property.Name] = property.Value.Clone();
+                        }
+                    }
+
+                    RecordedRequest request;
+                    lock (_requests)
+                    {
+                        request = new RecordedRequest(_requests.Count, path, body);
+                        _requests.Add(request);
+                    }
+
+                    var (status, responseBody) = _respond(request);
+                    if (status == 0)
+                    {
+                        // Reset the connection: the client sees it end with no response.
+                        client.LingerState = new LingerOption(true, 0);
+                        return;
+                    }
+                    var buffer = Encoding.UTF8.GetBytes(responseBody);
+                    // One request per connection, as a fresh connection per attempt: no
+                    // keep-alive connection for HttpClient to resend a request on by itself.
+                    var head = Encoding.ASCII.GetBytes(
+                        $"HTTP/1.1 {status} {(status == 200 ? "OK" : "Error")}\r\n" +
+                        "Content-Type: application/json\r\n" +
+                        $"Content-Length: {buffer.Length}\r\n" +
+                        "Connection: close\r\n\r\n");
+                    stream.Write(head, 0, head.Length);
+                    stream.Write(buffer, 0, buffer.Length);
+                    stream.Flush();
+                }
+                catch (IOException)
+                {
+                }
+                catch (SocketException)
+                {
                 }
             }
+        }
 
-            RecordedRequest request;
-            lock (_requests)
+        /// <summary>Reads one request: its path (query left off) and its body as text.</summary>
+        private static (string Path, string Body) ReadRequest(NetworkStream stream)
+        {
+            var head = new List<byte>();
+            while (head.Count < 4 || head[^4] != '\r' || head[^3] != '\n' || head[^2] != '\r' || head[^1] != '\n')
             {
-                request = new RecordedRequest(_requests.Count, context.Request.Url!.AbsolutePath, body);
-                _requests.Add(request);
-            }
-
-            var (status, responseBody) = _respond(request);
-            try
-            {
-                if (status == 0)
+                var next = stream.ReadByte();
+                if (next < 0)
                 {
-                    context.Response.Abort();
-                    return;
+                    throw new IOException("connection closed before the request headers ended");
                 }
-                var buffer = Encoding.UTF8.GetBytes(responseBody);
-                // One request per connection, as a fresh connection per attempt: no
-                // keep-alive connection for HttpClient to resend a request on by itself.
-                context.Response.KeepAlive = false;
-                context.Response.StatusCode = status;
-                context.Response.ContentType = "application/json";
-                context.Response.ContentLength64 = buffer.Length;
-                context.Response.OutputStream.Write(buffer, 0, buffer.Length);
-                context.Response.Close();
+                head.Add((byte)next);
             }
-            catch (HttpListenerException)
+            var lines = Encoding.ASCII.GetString(head.ToArray()).Split("\r\n");
+            var target = lines[0].Split(' ')[1];
+            var query = target.IndexOf('?');
+            var path = query < 0 ? target : target.Substring(0, query);
+            var length = 0;
+            foreach (var line in lines.Skip(1))
             {
+                var colon = line.IndexOf(':');
+                if (colon > 0 && line.Substring(0, colon).Trim().Equals("Content-Length", StringComparison.OrdinalIgnoreCase))
+                {
+                    length = int.Parse(line.Substring(colon + 1).Trim(), CultureInfo.InvariantCulture);
+                }
             }
+            var body = new byte[length];
+            var read = 0;
+            while (read < length)
+            {
+                var n = stream.Read(body, read, length - read);
+                if (n == 0)
+                {
+                    throw new IOException("connection closed before the request body ended");
+                }
+                read += n;
+            }
+            return (path, Encoding.UTF8.GetString(body));
         }
 
         public void Dispose()
         {
             _listener.Stop();
-            _listener.Close();
             _thread.Join(TimeSpan.FromSeconds(2));
-        }
-
-        private static int GetFreeTcpPort()
-        {
-            var listener = new TcpListener(IPAddress.Loopback, 0);
-            listener.Start();
-            var port = ((IPEndPoint)listener.LocalEndpoint).Port;
-            listener.Stop();
-            return port;
         }
     }
 }

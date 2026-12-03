@@ -1417,11 +1417,16 @@ namespace AuthForge
             var rateRetryDelays = new[] { 2, 5 };
             var networkRetried = false;
             var rateAttempt = 0;
+            var attempt = 0;
 
             while (true)
             {
-                if (rateAttempt > 0 && body.ContainsKey("nonce"))
+                if (attempt++ > 0 && body.ContainsKey("nonce"))
                 {
+                    // Every attempt, the transport retry included, carries a fresh nonce: the
+                    // server records each nonce it sees, so a lost request's nonce resent would
+                    // be refused as replay_detected. The caller checks the response against
+                    // data["nonce"], the nonce of the attempt that produced it.
                     body["nonce"] = GenerateNonce();
                     data["nonce"] = body["nonce"];
                 }
@@ -1466,6 +1471,9 @@ namespace AuthForge
                 }
                 catch (Exception ex) when (ex is HttpRequestException || ex is TaskCanceledException)
                 {
+                    // No complete HTTP response arrived (refused, reset, closed before the
+                    // response, timeout): retried once. Any HTTP response, a 5xx included, is
+                    // final above, except a rate limit.
                     if (!networkRetried)
                     {
                         networkRetried = true;

@@ -388,6 +388,66 @@ public class RenewalTests
         }
     }
 
+    [Theory]
+    [InlineData("/auth/validate")]
+    [InlineData("/auth/heartbeat")]
+    [InlineData("/auth/renew")]
+    public void LostResponse_IsRetriedOnceWithAFreshNonce(string path)
+    {
+        var clock = new FakeClock();
+        var dropped = 0;
+        using var api = new FakeApi(r =>
+            r.Path == path && Interlocked.Increment(ref dropped) == 1 ? Drop : Session(r, clock.Wall));
+        using var harness = new Harness(api.BaseUrl, clock, onlineHeartbeat: path == "/auth/heartbeat");
+
+        Assert.True(harness.Client.Login(LicenseKey));
+        if (path == "/auth/renew")
+        {
+            clock.Advance(Lifetime);
+        }
+        Assert.True(harness.Client.HeartbeatTick());
+
+        var attempts = api.Requests.Where(r => r.Path == path).ToList();
+        Assert.Equal(2, attempts.Count);
+        // The response to the retry echoes the retry's nonce, and is accepted.
+        Assert.NotEqual(attempts[0].Str("nonce"), attempts[1].Str("nonce"));
+        Assert.All(api.Requests, r => Assert.Matches("^[0-9a-f]{32}$", r.Str("nonce")!));
+        Assert.Equal(api.Requests.Count, api.Requests.Select(r => r.Str("nonce")).Distinct().Count());
+        Assert.Equal(new[] { TimeSpan.FromSeconds(2) }, harness.Sleeps);
+        Assert.True(harness.Client.IsAuthenticated());
+        Assert.Empty(harness.Failures);
+    }
+
+    [Fact]
+    public void RateLimitRetries_EachCarryAFreshNonce()
+    {
+        var clock = new FakeClock();
+        var limited = 0;
+        using var api = new FakeApi(r =>
+            Interlocked.Increment(ref limited) <= 2 ? Failed(429, "rate_limited") : Session(r, clock.Wall));
+        using var harness = new Harness(api.BaseUrl, clock);
+
+        Assert.True(harness.Client.Login(LicenseKey));
+
+        Assert.Equal(3, api.Requests.Count);
+        Assert.Equal(3, api.Requests.Select(r => r.Str("nonce")).Distinct().Count());
+        Assert.Equal(new[] { TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(5) }, harness.Sleeps);
+    }
+
+    [Fact]
+    public void ServerErrorResponse_IsNotRetried()
+    {
+        var clock = new FakeClock();
+        using var api = new FakeApi(r => (502, "Bad Gateway"));
+        using var harness = new Harness(api.BaseUrl, clock);
+
+        Assert.False(harness.Client.Login(LicenseKey));
+
+        Assert.Single(api.Requests);
+        Assert.Empty(harness.Sleeps);
+        Assert.Equal("http_error_502", harness.Client.LastFailure!.Code);
+    }
+
     [Fact]
     public void IsAuthenticated_CountsSleep_OnTheWallClock()
     {
@@ -615,6 +675,9 @@ public class RenewalTests
         }));
     }
 
+    /// <summary>Read the request, then close the connection without answering.</summary>
+    private static readonly (int Status, string Body) Drop = (0, string.Empty);
+
     private static (int Status, string Body) Failed(int status, string code)
     {
         return (status, JsonSerializer.Serialize(new Dictionary<string, object?> { ["status"] = "failed", ["error"] = code }));
@@ -639,6 +702,7 @@ public class RenewalTests
         private readonly List<(string Reason, Exception? Error)> _failures = new();
         private readonly List<string> _warnings = new();
         private readonly List<int> _exits = new();
+        private readonly List<TimeSpan> _sleeps = new();
 
         public Harness(
             string baseUrl,
@@ -671,7 +735,13 @@ public class RenewalTests
             Client.HeartbeatThreadEnabled = false;
             Client.WallClock = () => clock.Wall;
             Client.MonotonicClock = () => clock.Mono;
-            Client.SleepFn = _ => { };
+            Client.SleepFn = delay =>
+            {
+                lock (_gate)
+                {
+                    _sleeps.Add(delay);
+                }
+            };
             Client.WarnFn = message =>
             {
                 lock (_gate)
@@ -705,6 +775,11 @@ public class RenewalTests
             get { lock (_gate) { return _exits.ToList(); } }
         }
 
+        public IReadOnlyList<TimeSpan> Sleeps
+        {
+            get { lock (_gate) { return _sleeps.ToList(); } }
+        }
+
         public string SingleFailureCode()
         {
             var (reason, error) = Assert.Single(Failures);
@@ -725,7 +800,8 @@ public class RenewalTests
 
     /// <summary>
     /// A local HTTP server that answers each request on its own thread (a handler may make
-    /// the client send another request) and records them in arrival order.
+    /// the client send another request) and records them in arrival order. A status of 0
+    /// (<see cref="Drop"/>) closes the connection without an answer.
     /// </summary>
     private sealed class FakeApi : IDisposable
     {
@@ -796,7 +872,15 @@ public class RenewalTests
             var (status, responseBody) = _respond(request);
             try
             {
+                if (status == 0)
+                {
+                    context.Response.Abort();
+                    return;
+                }
                 var buffer = Encoding.UTF8.GetBytes(responseBody);
+                // One request per connection, as a fresh connection per attempt: no
+                // keep-alive connection for HttpClient to resend a request on by itself.
+                context.Response.KeepAlive = false;
                 context.Response.StatusCode = status;
                 context.Response.ContentType = "application/json";
                 context.Response.ContentLength64 = buffer.Length;

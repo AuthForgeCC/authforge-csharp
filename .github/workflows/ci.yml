@@ -10,14 +10,30 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    # The HWID is read differently on each OS (registry, ioreg, /etc/machine-id); the live
+    # HWID tests check each one on its own runner.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       # Actions are pinned to a commit; the comment names the release. Dependabot updates both.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
         with:
           dotnet-version: "8.0.x"
-      - name: Build
+      - name: Build (netstandard2.0 and net6.0)
         run: dotnet build AuthForge.csproj -c Release
+      - name: Build the netstandard2.0 target on its own
+        run: dotnet build AuthForge.csproj -c Release -f netstandard2.0
       - name: Test
         run: dotnet test AuthForge.Tests/AuthForge.Tests.csproj -c Release --verbosity normal
+      - name: No known vulnerable packages
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          dotnet list AuthForge.csproj package --vulnerable --include-transitive 2>&1 | tee vulnerable.txt
+          if grep -qi "has the following vulnerable packages" vulnerable.txt; then
+            exit 1
+          fi

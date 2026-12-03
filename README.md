@@ -2,7 +2,7 @@
 
 Official C# SDK for [AuthForge](https://authforge.cc): credit-based license key authentication with Ed25519-verified responses.
 
-Dependencies: `BouncyCastle.Cryptography` for Ed25519 verification. Targets .NET 6+.
+Dependencies: `BouncyCastle.Cryptography` for Ed25519 verification. Targets `netstandard2.0` (.NET Framework 4.6.2 and later, Unity) and `net6.0` (.NET 6 and later); see [Requirements](#requirements).
 
 ## How licensing works
 
@@ -440,8 +440,10 @@ The `test_vectors.json` file is shared across all SDKs and validates cross-langu
 
 ## Requirements
 
-- .NET 6+
-- NuGet package: `BouncyCastle.Cryptography`
+- **Targets**: `netstandard2.0`, for .NET Framework 4.6.2 and later and for Unity, and `net6.0`, for .NET 6 and later. On `netstandard2.0` the package also brings `System.Text.Json` and `System.Text.Encodings.Web`.
+- **NuGet dependency**: `BouncyCastle.Cryptography`.
+- **Trimming and NativeAOT are not supported**: the SDK serializes and parses JSON with reflection-based `System.Text.Json`, which trimming can break. Publish without `PublishTrimmed` and `PublishAot`.
+- **Tests** run on net6.0 (`dotnet test AuthForge.Tests`, which rolls forward to a newer installed runtime). CI runs them on Linux, Windows and macOS and also builds the `netstandard2.0` target; the suite itself does not run under .NET Framework.
 
 ## License
 

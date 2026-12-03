@@ -52,8 +52,26 @@ public class HeartbeatTests
         Assert.True(failure.IsFatal);
         Assert.False(harness.Client.IsAuthenticated());
         Assert.Null(harness.Client.GetSessionKind());
-        Assert.Equal(1, server.RequestCount);
+        // With AutoRenew (the default) a session_expired answer is renewed first; here the
+        // renewal is answered the same way, which ends the session.
+        Assert.Equal(
+            code == "session_expired" ? new[] { "/auth/heartbeat", "/auth/renew" } : new[] { "/auth/heartbeat" },
+            server.Paths);
         Assert.Empty(harness.Sleeps);
+    }
+
+    [Fact]
+    public void SessionExpiredAnswer_WithoutAutoRenew_EndsTheSession()
+    {
+        using var server = ScriptedServer.Respond((401, FailedBody("session_expired")));
+        using var harness = new Harness(server.BaseUrl, autoRenew: false);
+        harness.SeedOnlineSession();
+
+        Assert.False(harness.Client.HeartbeatTick());
+
+        Assert.Equal("session_expired", harness.SingleFailure().Code);
+        Assert.False(harness.Client.IsAuthenticated());
+        Assert.Equal(new[] { "/auth/heartbeat" }, server.Paths);
     }
 
     [Fact]
@@ -238,14 +256,22 @@ public class HeartbeatTests
         Assert.Equal(2, server.RequestCount);
     }
 
-    [Fact]
-    public void TransientFailureAfterSessionTtl_IsPromotedToSessionExpired()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TransientFailureAfterSessionTtl_IsPromotedToSessionExpired(bool autoRenew)
     {
         using var server = ScriptedServer.Respond((500, FailedBody("system_error")));
-        using var harness = new Harness(server.BaseUrl);
+        using var harness = new Harness(server.BaseUrl, autoRenew: autoRenew);
         harness.SeedOnlineSession(expiresIn: DateTimeOffset.UtcNow.ToUnixTimeSeconds() - 60);
 
         Assert.False(harness.Client.HeartbeatTick());
+
+        // With AutoRenew the lapsed session is renewed first; the renewal failing the
+        // same way leaves no lifetime to keep the session on.
+        Assert.Equal(
+            autoRenew ? new[] { "/auth/heartbeat", "/auth/renew" } : new[] { "/auth/heartbeat" },
+            server.Paths);
 
         var failure = harness.SingleFailure();
         Assert.Equal("session_expired", failure.Code);
@@ -422,11 +448,13 @@ public class HeartbeatTests
         Assert.Equal("us-east-1", harness.Client.GetLicenseVariables()!["region"]!.ToString());
     }
 
+    // The default mode without AutoRenew, as in 2.0.1: no request after login. The default
+    // mode with AutoRenew (refresh and renewal) is in RenewalTests.
     [Fact]
     public void GracePeriodExpiry_IsSessionExpiredAndClearsSession()
     {
         var validate = Vectors.Case("validate_success");
-        using var harness = new Harness("http://127.0.0.1", onlineHeartbeat: false);
+        using var harness = new Harness("http://127.0.0.1", onlineHeartbeat: false, autoRenew: false);
         harness.SeedOnlineSession(
             expiresIn: DateTimeOffset.UtcNow.ToUnixTimeSeconds() - 1,
             payload: validate.Payload,
@@ -445,7 +473,7 @@ public class HeartbeatTests
     public void GracePeriodWithinTtl_KeepsSession()
     {
         var validate = Vectors.Case("validate_success");
-        using var harness = new Harness("http://127.0.0.1", onlineHeartbeat: false);
+        using var harness = new Harness("http://127.0.0.1", onlineHeartbeat: false, autoRenew: false);
         harness.SeedOnlineSession(payload: validate.Payload, signature: validate.Signature);
 
         Assert.True(harness.Client.HeartbeatTick());
@@ -738,7 +766,8 @@ public class HeartbeatTests
             bool onlineHeartbeat = true,
             int requestTimeout = 5,
             Action<AuthForgeClient, string, Exception?>? onFailure = null,
-            bool withOnFailure = true)
+            bool withOnFailure = true,
+            bool autoRenew = true)
         {
             Client = new AuthForgeClient(
                 "app-id",
@@ -759,6 +788,7 @@ public class HeartbeatTests
                     : null,
                 requestTimeout: requestTimeout,
                 hwidOverride: "test-hwid");
+            Client.AutoRenew = autoRenew;
             Client.SleepFn = delay =>
             {
                 lock (_gate)
@@ -837,9 +867,15 @@ public class HeartbeatTests
 
         public void SeedOnlineSession(long? expiresIn = null, string? payload = null, string? signature = null)
         {
+            var expiry = expiresIn ?? DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 3600;
+            var wall = Client.WallClock();
             SetField(Client, "_licenseKey", "license-key");
             SetField(Client, "_sessionToken", "session.seed.token");
-            SetField(Client, "_sessionExpiresIn", expiresIn ?? DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 3600);
+            SetField(Client, "_sessionExpiresIn", expiry);
+            // A session received now that lasts until expiresIn (negative: already over).
+            SetField(Client, "_sessionLifetime", expiry - wall);
+            SetField(Client, "_receivedWall", wall);
+            SetField(Client, "_receivedMono", Client.MonotonicClock());
             SetField(Client, "_rawPayloadB64", payload);
             SetField(Client, "_signature", signature);
             SetField(Client, "_authenticated", true);
@@ -858,6 +894,7 @@ public class HeartbeatTests
         private readonly (int Status, string Body)[] _script;
         private readonly bool _hang;
         private readonly List<HttpListenerContext> _hungContexts = new();
+        private readonly List<string> _paths = new();
         private readonly Thread _thread;
         private int _requestCount;
 
@@ -881,6 +918,17 @@ public class HeartbeatTests
 
         public int RequestCount => Volatile.Read(ref _requestCount);
 
+        public IReadOnlyList<string> Paths
+        {
+            get
+            {
+                lock (_paths)
+                {
+                    return _paths.ToList();
+                }
+            }
+        }
+
         public Action<int>? BeforeRespond { get; set; }
 
         private void Serve()
@@ -897,6 +945,10 @@ public class HeartbeatTests
                     return;
                 }
 
+                lock (_paths)
+                {
+                    _paths.Add(context.Request.Url!.AbsolutePath);
+                }
                 var index = Interlocked.Increment(ref _requestCount) - 1;
                 using (var reader = new StreamReader(context.Request.InputStream, Encoding.UTF8))
                 {

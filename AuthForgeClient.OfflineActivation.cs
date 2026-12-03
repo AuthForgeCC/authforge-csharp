@@ -129,7 +129,7 @@ namespace AuthForge
             // The server's hwid_mismatch means "no free seat"; a file that fails
             // local checks is always offline_file_rejected, with the verifier's
             // reason in the message.
-            var verified = VerifyLicenseFile(file, AppId, PublicKeys, _hwid);
+            var verified = VerifyLicenseFile(file, AppId, PublicKeys, _hwid, WallNow());
             if (!verified.Ok)
             {
                 var reason = verified.Error ?? "unknown_error";

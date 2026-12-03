@@ -230,7 +230,7 @@ namespace AuthForge
                 return false;
             }
 
-            var result = VerifyLicenseFile(text, AppId, PublicKeys, _hwid);
+            var result = VerifyLicenseFile(text, AppId, PublicKeys, _hwid, WallNow());
             if (!result.Ok)
             {
                 FailSoft("offline_login_failed", new ArgumentException(result.Error ?? "unknown_error"));
@@ -583,10 +583,12 @@ namespace AuthForge
             Logout();
             var license = result.License!;
             long? expiresIn = null;
+            double? expiresAt = null;
             if (license.ExpiresAt != null
                 && DateTimeOffset.TryParse(license.ExpiresAt, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var exp))
             {
                 expiresIn = exp.ToUnixTimeSeconds();
+                expiresAt = exp.ToUnixTimeMilliseconds() / 1000.0;
             }
 
             lock (_lock)
@@ -596,6 +598,8 @@ namespace AuthForge
                 _sessionToken = null;
                 _sessionKind = SessionKind.Offline;
                 _sessionExpiresIn = expiresIn;
+                // IsAuthenticated turns false once the file's expiresAt has passed.
+                _offlineExpiresAt = expiresAt;
                 _rawPayloadB64 = license.PayloadBase64;
                 _signature = license.SignatureBase64;
                 _keyId = license.KeyId;

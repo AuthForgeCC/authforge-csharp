@@ -119,7 +119,19 @@ namespace AuthForge
         private bool _authenticated;
         private SessionKind? _sessionKind;
         private OfflineLicense? _offlineLicense;
+        // Expiry of the offline file in use (Unix seconds), null for a lifetime file.
+        private double? _offlineExpiresAt;
+        // The online session's lifetime on the local clocks: the signed lifetime
+        // (expiry minus the signed issue time) and the wall and monotonic clocks
+        // when it was received. See SessionLeftLocked.
+        private double _sessionLifetime;
+        private double _receivedWall;
+        private double _receivedMono;
         private readonly string _hwid;
+
+        private const int MinSessionTtlSeconds = 3600;
+        private const int MaxSessionTtlSeconds = 604800;
+        private const int DefaultSessionTtlSeconds = 86400;
 
         public string AppId { get; }
         /// <summary>
@@ -139,11 +151,12 @@ namespace AuthForge
         public IReadOnlyList<string> PublicKeys { get; }
         /// <summary>
         /// When <c>true</c>, the SDK performs online check-ins: it calls
-        /// <c>/auth/heartbeat</c> every <see cref="HeartbeatInterval"/> seconds
-        /// for fast revocation and concurrent-use detection. When <c>false</c>
-        /// (the default), the app runs through the grace period: it keeps
-        /// re-verifying the signed session locally and fails once the session
-        /// TTL expires, with no network traffic after activation.
+        /// <c>/auth/heartbeat</c> every <see cref="HeartbeatInterval"/> seconds, so a
+        /// revocation, an expiry or a device reset ends the session within one interval.
+        /// When <c>false</c> (the default), the app runs through the grace period: it keeps
+        /// re-verifying the signed session locally, with no network traffic after activation
+        /// until the session nears its end; then <see cref="AutoRenew"/> refreshes it with one
+        /// check-in (or, with <see cref="AutoRenew"/> off, the session ends with its TTL).
         /// </summary>
         public bool OnlineHeartbeat { get; }
         /// <summary>
@@ -163,9 +176,25 @@ namespace AuthForge
         /// <c>null</c> (or &lt;= 0) means "let the server pick its default"
         /// (24h today). The server clamps to [3600, 604800] (1h to 7d);
         /// out-of-range values are silently clamped. Online check-ins refresh
-        /// the token while preserving the requested lifetime.
+        /// the token while preserving the requested lifetime; a renewal sends it too.
+        /// A <see cref="HeartbeatInterval"/> of half the TTL or more writes a warning
+        /// at construction: the session could run out between two checks.
         /// </summary>
         public int? TtlSeconds { get; }
+
+        /// <summary>
+        /// Keep the session going past its lifetime (default <c>true</c>). In the default
+        /// mode the SDK sends one check-in (<c>/auth/heartbeat</c>, billed as a check-in)
+        /// when a fifth of the session is left, or two <see cref="HeartbeatInterval"/>s if
+        /// that is more; when a session has lapsed (a check-in answered
+        /// <c>session_expired</c>, or the lifetime ran out during a long sleep or an
+        /// outage) it renews it with <c>/auth/renew</c> (1 credit, like a login) without a
+        /// new <see cref="Login"/>. A renewal never takes a new seat. With <c>false</c> the
+        /// client behaves as 2.0.1: the default mode makes no request after
+        /// <see cref="Login"/> and a session ends at the end of its lifetime. Set it before
+        /// <see cref="Login"/>.
+        /// </summary>
+        public bool AutoRenew { get; set; } = true;
 
         private readonly IReadOnlyList<Ed25519PublicKeyParameters> _verifyPublicKeys;
 
@@ -362,6 +391,49 @@ namespace AuthForge
             }
             _verifyPublicKeys = verifyKeys;
             _hwid = ResolveHwid(hwidOverride);
+
+            // A session lasts its TTL; checking less often than twice per TTL lets it run
+            // out between two checks (each lapse then costs a renewal, or ends the session).
+            var ttl = TtlSeconds.HasValue
+                ? Math.Min(Math.Max(TtlSeconds.Value, MinSessionTtlSeconds), MaxSessionTtlSeconds)
+                : DefaultSessionTtlSeconds;
+            if (HeartbeatInterval >= ttl / 2.0)
+            {
+                WarnAtConstruction(
+                    $"AuthForge: heartbeatInterval {HeartbeatInterval}s is at least half the session TTL {ttl}s; sessions may lapse between background checks");
+            }
+        }
+
+        [ThreadStatic]
+        private static Action<string>? _constructionWarnHookForTests;
+
+        /// <summary>
+        /// Test hook: receives the warnings written while a client is constructed (on this
+        /// thread) instead of stderr.
+        /// </summary>
+        internal static Action<string>? ConstructionWarnHookForTests
+        {
+            get => _constructionWarnHookForTests;
+            set => _constructionWarnHookForTests = value;
+        }
+
+        private static void WarnAtConstruction(string message)
+        {
+            var hook = ConstructionWarnHookForTests;
+            if (hook is not null)
+            {
+                hook(message);
+                return;
+            }
+
+            try
+            {
+                Console.Error.WriteLine(message);
+            }
+            catch
+            {
+                // No usable stderr (a GUI process): nothing else to do.
+            }
         }
 
         /// <summary>
@@ -397,6 +469,13 @@ namespace AuthForge
                 throw new ArgumentException("license_key must be a non-empty string", nameof(licenseKey));
             }
             RequireAppSecret();
+
+            lock (_lock)
+            {
+                // A background check still in flight belongs to the session this call
+                // replaces: its result is dropped, whatever this login's outcome.
+                _sessionGeneration++;
+            }
 
             try
             {
@@ -439,8 +518,7 @@ namespace AuthForge
                 }
 
                 var responseObj = PostJson("/auth/validate", body);
-                var expectedNonce = body.TryGetValue("nonce", out var usedNonce) ? (usedNonce?.ToString() ?? string.Empty) : string.Empty;
-                var parsed = ParseSignedValidateResponse(responseObj, expectedNonce, _hwid, licenseKey);
+                var parsed = ParseSignedValidateResponse(responseObj, SentNonce(body), _hwid, licenseKey, WallClock());
                 var sessionData = ConvertToObjectMap(parsed.PayloadJson);
                 var appVars = parsed.PayloadJson.TryGetValue("appVariables", out var appVarsElement)
                     ? ConvertJsonElementObject(appVarsElement)
@@ -557,11 +635,14 @@ namespace AuthForge
             return ConvertToObjectMap(preSessionResponse);
         }
 
+        /// <summary>Test hook: when <c>false</c>, <see cref="Login"/> starts no background thread.</summary>
+        internal bool HeartbeatThreadEnabled { get; set; } = true;
+
         private void StartHeartbeatOnce()
         {
             lock (_lock)
             {
-                if (_heartbeatStarted || _sessionKind == SessionKind.Offline)
+                if (_heartbeatStarted || _sessionKind == SessionKind.Offline || !HeartbeatThreadEnabled)
                 {
                     return;
                 }
@@ -591,11 +672,21 @@ namespace AuthForge
         }
 
         /// <summary>
-        /// Runs one background check. Transient failures keep the session and
-        /// return <c>true</c> so check-ins continue; without <see cref="OnFailure"/>
-        /// they write a one-line warning to stderr. Definitive failures clear
-        /// the session before <see cref="OnFailure"/> runs and return <c>false</c>.
-        /// A result for a session that was replaced or logged out meanwhile is dropped.
+        /// Runs one background check (what the background thread runs every
+        /// <see cref="HeartbeatInterval"/> seconds):
+        /// <list type="bullet">
+        /// <item>Online check-ins: one <c>/auth/heartbeat</c>. With <see cref="AutoRenew"/>, a
+        /// <c>session_expired</c> answer, or a transient failure once the session's lifetime
+        /// is over, renews the session (<c>/auth/renew</c>) in the same tick.</item>
+        /// <item>Default mode: the stored signature is checked again. With
+        /// <see cref="AutoRenew"/>, one check-in once the session is near its end and a renewal
+        /// once it is over; without it, the session ends when its lifetime is over.</item>
+        /// </list>
+        /// Transient failures keep the session and return <c>true</c> (online check-ins report
+        /// them; without <see cref="OnFailure"/> as a one-line stderr warning). Definitive
+        /// failures end the session before they are reported and return <c>false</c>. A result
+        /// for a session that was replaced or logged out meanwhile is dropped, and after a
+        /// session has ended a tick does nothing.
         /// </summary>
         internal bool HeartbeatTick()
         {
@@ -609,47 +700,250 @@ namespace AuthForge
                 generation = _sessionGeneration;
             }
 
-            AuthForgeException failure;
+            var autoRenew = AutoRenew;
+            TickFailure? outcome;
             try
             {
-                if (OnlineHeartbeat)
-                {
-                    ServerHeartbeat(generation);
-                }
-                else
-                {
-                    GracePeriodCheck();
-                }
-                return true;
+                outcome = OnlineHeartbeat ? OnlineCheck(generation, autoRenew) : GraceCheck(generation, autoRenew);
             }
             catch (Exception ex)
             {
-                failure = NormalizeHeartbeatError(ex);
+                outcome = TickFailure.Reported(NormalizeHeartbeatError(ex));
             }
 
+            AuthForgeException failure;
             lock (_lock)
             {
                 if (generation != _sessionGeneration)
                 {
                     return _sessionKind == SessionKind.Online;
                 }
-                if (failure.IsTransient && LocalSessionExpiredLocked())
+                if (outcome is null)
                 {
-                    failure = new AuthForgeException("session_expired", "session_expired", failure);
+                    return true;
                 }
+                failure = outcome.Error;
                 if (failure.IsFatal)
                 {
                     ClearSessionLocked();
                 }
+                else if (!outcome.Report)
+                {
+                    return true;
+                }
             }
 
+            ReportBackgroundFailure(failure);
+            return failure.IsTransient;
+        }
+
+        /// <summary>A background failure, and whether a transient one is reported (definitive ones always are).</summary>
+        private sealed class TickFailure
+        {
+            private TickFailure(AuthForgeException error, bool report)
+            {
+                Error = error;
+                Report = report;
+            }
+
+            public AuthForgeException Error { get; }
+
+            public bool Report { get; }
+
+            public static TickFailure Reported(AuthForgeException error) => new TickFailure(error, report: true);
+
+            public static TickFailure Silent(AuthForgeException error) => new TickFailure(error, report: false);
+        }
+
+        private static AuthForgeException SessionExpired(AuthForgeException? cause = null)
+        {
+            return new AuthForgeException("session_expired", "session_expired", cause);
+        }
+
+        /// <summary>Online check-ins: one <c>/auth/heartbeat</c>, renewing when the session has lapsed.</summary>
+        private TickFailure? OnlineCheck(int generation, bool autoRenew)
+        {
+            AuthForgeException error;
+            try
+            {
+                ServerHeartbeat(generation);
+                return null;
+            }
+            catch (Exception ex)
+            {
+                error = NormalizeHeartbeatError(ex);
+            }
+
+            if (error.Code == "session_expired" && autoRenew)
+            {
+                // An expired token, or one signed with a session secret that has since been rotated.
+                return Renew(generation, reportTransient: true);
+            }
+            if (error.IsFatal)
+            {
+                return TickFailure.Reported(error);
+            }
+
+            bool lapsed;
+            lock (_lock)
+            {
+                lapsed = generation == _sessionGeneration && SessionLeftLocked() <= 0;
+            }
+            if (!lapsed)
+            {
+                return TickFailure.Reported(error);
+            }
+            // A transient failure cannot keep a session past its signed lifetime.
+            return autoRenew ? Renew(generation, reportTransient: true) : TickFailure.Reported(SessionExpired(error));
+        }
+
+        /// <summary>
+        /// Default mode: re-check the stored signature; with <see cref="AutoRenew"/>, refresh
+        /// the session with one check-in when it is near its end and renew it once it is over.
+        /// </summary>
+        private TickFailure? GraceCheck(int generation, bool autoRenew)
+        {
+            GracePeriodCheck();
+
+            double left;
+            double lifetime;
+            lock (_lock)
+            {
+                if (generation != _sessionGeneration)
+                {
+                    return null;
+                }
+                left = SessionLeftLocked();
+                lifetime = _sessionLifetime;
+            }
+
+            if (!autoRenew)
+            {
+                return left > 0 ? null : TickFailure.Reported(SessionExpired());
+            }
+            if (left <= 0)
+            {
+                return Renew(generation, reportTransient: false);
+            }
+            // The last fifth of the session, or two intervals if that is more, so that one
+            // failed attempt can be retried at the next tick before the session ends.
+            if (left > Math.Max(lifetime / 5.0, 2.0 * HeartbeatInterval))
+            {
+                return null;
+            }
+
+            try
+            {
+                ServerHeartbeat(generation);
+                return null;
+            }
+            catch (Exception ex)
+            {
+                var error = NormalizeHeartbeatError(ex);
+                if (error.Code == "session_expired")
+                {
+                    return Renew(generation, reportTransient: false);
+                }
+                // The default mode never reported a check-in it did not need: a transient
+                // failure is retried at the next tick, silently.
+                return error.IsFatal ? TickFailure.Reported(error) : TickFailure.Silent(error);
+            }
+        }
+
+        /// <summary>
+        /// <c>POST /auth/renew</c>: a new signed session for this device, checked as a login
+        /// response is, replacing the session and both variable maps. A definitive answer ends
+        /// the session; a transient one keeps it while its lifetime lasts (reported only with
+        /// online check-ins) and ends it with <c>session_expired</c> once the lifetime is over.
+        /// </summary>
+        private TickFailure? Renew(int generation, bool reportTransient)
+        {
+            string? licenseKey;
+            lock (_lock)
+            {
+                if (generation != _sessionGeneration)
+                {
+                    return null;
+                }
+                licenseKey = _licenseKey;
+            }
+
+            AuthForgeException error;
+            try
+            {
+                if (string.IsNullOrEmpty(licenseKey) || string.IsNullOrEmpty(AppSecret))
+                {
+                    throw new AuthForgeException("missing_license_key", "missing_license_key: nothing to renew the session with");
+                }
+
+                var body = new Dictionary<string, object?>
+                {
+                    ["appId"] = AppId,
+                    ["appSecret"] = AppSecret,
+                    ["licenseKey"] = licenseKey,
+                    ["hwid"] = _hwid,
+                    ["nonce"] = GenerateNonce(),
+                };
+                if (TtlSeconds.HasValue)
+                {
+                    body["ttlSeconds"] = TtlSeconds.Value;
+                }
+                var responseObj = PostJson(RenewPath, body);
+                responseObj.TryGetValue("status", out var statusElement);
+                if (!IsSuccessStatus(statusElement))
+                {
+                    // Only {"status":"failed","error":"<code>"} is a verdict; a server without
+                    // the route (404) or a proxy page is transient.
+                    throw HeartbeatRejection(responseObj);
+                }
+                ApplySignedResponse(responseObj, SentNonce(body), licenseKey!, SessionUpdate.Renewal, generation);
+                return null;
+            }
+            catch (Exception ex)
+            {
+                error = NormalizeHeartbeatError(ex);
+            }
+
+            if (error.IsFatal)
+            {
+                return TickFailure.Reported(error);
+            }
+
+            bool live;
+            lock (_lock)
+            {
+                if (generation != _sessionGeneration)
+                {
+                    return null;
+                }
+                live = SessionLeftLocked() > 0;
+            }
+            if (!live)
+            {
+                return TickFailure.Reported(SessionExpired(error));
+            }
+            return reportTransient ? TickFailure.Reported(error) : TickFailure.Silent(error);
+        }
+
+        private const string RenewPath = "/auth/renew";
+
+        private static string SentNonce(Dictionary<string, object?> body)
+        {
+            return body.TryGetValue("nonce", out var usedNonce) ? (usedNonce?.ToString() ?? string.Empty) : string.Empty;
+        }
+
+        /// <summary>
+        /// Reports a background failure to <see cref="OnFailure"/>; without it, a transient
+        /// failure is one stderr line and checking continues.
+        /// </summary>
+        private void ReportBackgroundFailure(AuthForgeException failure)
+        {
             if (failure.IsTransient && OnFailure is null)
             {
                 WarnFn($"AuthForge: background check failed ({failure.Code}); retrying next interval");
-                return true;
+                return;
             }
             Fail("heartbeat_failed", failure);
-            return failure.IsTransient;
         }
 
         internal static AuthForgeException NormalizeHeartbeatError(Exception ex)
@@ -672,19 +966,39 @@ namespace AuthForge
             return new AuthForgeException(code, message, ex);
         }
 
-        private bool LocalSessionExpiredLocked()
+        /// <summary>
+        /// Seconds the online session has left: its signed lifetime minus the time elapsed
+        /// since it was received, measured on both clocks and taking the larger. A wall clock
+        /// that is wrong by a constant amount does not matter, setting it back does not
+        /// stretch the session (the monotonic clock keeps counting), and sleep still counts
+        /// (the wall clock keeps counting where a monotonic clock may not).
+        /// </summary>
+        private double SessionLeftLocked()
         {
-            return _sessionExpiresIn.HasValue
-                && DateTimeOffset.UtcNow.ToUnixTimeSeconds() >= _sessionExpiresIn.Value;
+            var elapsed = Math.Max(MonotonicClock() - _receivedMono, WallClock() - _receivedWall);
+            return _sessionLifetime - elapsed;
+        }
+
+        /// <summary>Wall clock, Unix seconds; replaceable in tests.</summary>
+        internal Func<double> WallClock { get; set; } = () => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0;
+
+        /// <summary>Monotonic clock, seconds from an arbitrary start; replaceable in tests.</summary>
+        internal Func<double> MonotonicClock { get; set; } = () => Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency;
+
+        private DateTimeOffset WallNow()
+        {
+            return DateTimeOffset.FromUnixTimeMilliseconds((long)Math.Round(WallClock() * 1000.0));
         }
 
         private void ServerHeartbeat(int generation)
         {
             string? sessionToken;
+            string? licenseKey;
             string hwid;
             lock (_lock)
             {
                 sessionToken = _sessionToken;
+                licenseKey = _licenseKey;
                 hwid = _hwid;
             }
 
@@ -706,8 +1020,9 @@ namespace AuthForge
             {
                 throw HeartbeatRejection(responseObj);
             }
-            var expectedNonce = body.TryGetValue("nonce", out var usedNonce) ? (usedNonce?.ToString() ?? string.Empty) : string.Empty;
-            ApplySignedResponse(responseObj, expectedNonce, null, "heartbeat", generation);
+            // The check-in payload is signed with the session's hwid and licenseKey: a
+            // response for another device or license is refused like a bad signature.
+            ApplySignedResponse(responseObj, SentNonce(body), licenseKey, SessionUpdate.CheckIn, generation);
         }
 
         /// <summary>
@@ -738,21 +1053,19 @@ namespace AuthForge
         }
 
         /// <summary>
-        /// Grace period check: without any network traffic, re-verifies the
-        /// signed session captured at activation and fails once the session
-        /// TTL (the grace period) has expired.
+        /// Default mode, every tick: without any network traffic, re-verifies the signed
+        /// session captured at activation. The session's lifetime is judged by the tick
+        /// (<see cref="GraceCheck"/>) on both clocks.
         /// </summary>
         private void GracePeriodCheck()
         {
             string? rawPayloadB64;
             string? signature;
-            long? expiresIn;
 
             lock (_lock)
             {
                 rawPayloadB64 = _rawPayloadB64;
                 signature = _signature;
-                expiresIn = _sessionExpiresIn;
             }
 
             if (string.IsNullOrEmpty(rawPayloadB64) || string.IsNullOrEmpty(signature))
@@ -761,18 +1074,6 @@ namespace AuthForge
             }
 
             VerifySignature(rawPayloadB64, signature);
-
-            if (expiresIn is null)
-            {
-                throw new InvalidOperationException("missing_session_expiry");
-            }
-
-            var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-            if (now < expiresIn.Value)
-            {
-                return;
-            }
-            throw new AuthForgeException("session_expired");
         }
 
         private void ValidateAndStore(string licenseKey)
@@ -791,8 +1092,7 @@ namespace AuthForge
             }
             // A network failure throws here; Login() reports it once, as login_failed.
             var responseObj = PostJson("/auth/validate", body);
-            var expectedNonce = body.TryGetValue("nonce", out var usedNonce) ? (usedNonce?.ToString() ?? string.Empty) : string.Empty;
-            ApplySignedResponse(responseObj, expectedNonce, licenseKey, "validate", sentHwid: _hwid);
+            ApplySignedResponse(responseObj, SentNonce(body), licenseKey, SessionUpdate.Login);
         }
 
         private sealed class ParsedValidateSession
@@ -808,14 +1108,25 @@ namespace AuthForge
             public int? MaxHwidSlots { get; set; }
             public int? HwidCount { get; set; }
             public string? LicenseLabel { get; set; }
+            /// <summary>Seconds the session lasts from when it was received (always positive).</summary>
+            public double Lifetime { get; set; }
             public Dictionary<string, JsonElement> PayloadJson { get; set; } = new(StringComparer.Ordinal);
         }
 
+        /// <summary>
+        /// Checks a signed session response (status, nonce, signature, the signed
+        /// <c>hwid</c> / <c>licenseKey</c> when given) and reads it. The session's lifetime is
+        /// its signed expiry (lowered to the license's expiry when that comes first) minus its
+        /// signed issue time, or minus <paramref name="receivedWall"/> when the payload has no
+        /// usable <c>timestamp</c>; a session with no lifetime left is refused as
+        /// <c>session_expired</c>.
+        /// </summary>
         private ParsedValidateSession ParseSignedValidateResponse(
             Dictionary<string, JsonElement> responseObj,
             string expectedNonce,
-            string? sentHwid = null,
-            string? sentLicenseKey = null)
+            string? sentHwid,
+            string? sentLicenseKey,
+            double receivedWall)
         {
             responseObj.TryGetValue("status", out var statusElement);
             if (!IsSuccessStatus(statusElement))
@@ -891,8 +1202,35 @@ namespace AuthForge
                 licenseLabel = ll.GetString();
             }
 
+            // Both ends come from the signed payload, so a local clock that is off by a
+            // constant amount does not shorten or stretch the session.
+            double end = expiresIn.Value;
+            if (TryParseIsoSeconds(licenseExpiresAt, out var licenseEnd) && licenseEnd < end)
+            {
+                end = licenseEnd;
+            }
+            var issued = receivedWall;
+            if (payloadJson.TryGetValue("timestamp", out var timestampElement))
+            {
+                if (timestampElement.ValueKind == JsonValueKind.Number && timestampElement.TryGetDouble(out var unixSeconds))
+                {
+                    issued = unixSeconds;
+                }
+                else if (timestampElement.ValueKind == JsonValueKind.String
+                    && TryParseIsoSeconds(timestampElement.GetString(), out var isoSeconds))
+                {
+                    issued = isoSeconds;
+                }
+            }
+            var lifetime = end - issued;
+            if (!(lifetime > 0))
+            {
+                throw new AuthForgeException("session_expired");
+            }
+
             return new ParsedValidateSession
             {
+                Lifetime = lifetime,
                 SessionToken = sessionToken,
                 ExpiresIn = expiresIn.Value,
                 RawPayloadB64 = rawPayloadB64,
@@ -906,6 +1244,28 @@ namespace AuthForge
                 LicenseLabel = licenseLabel,
                 PayloadJson = payloadJson,
             };
+        }
+
+        private static readonly Regex IsoDatePrefixRegex = new Regex(@"^\d{4}-\d{2}-\d{2}", RegexOptions.CultureInvariant);
+
+        /// <summary>An ISO 8601 time (UTC when it has no offset) as Unix seconds with milliseconds.</summary>
+        private static bool TryParseIsoSeconds(string? value, out double unixSeconds)
+        {
+            unixSeconds = 0;
+            if (value is null || !IsoDatePrefixRegex.IsMatch(value))
+            {
+                return false;
+            }
+            if (!DateTimeOffset.TryParse(
+                    value,
+                    CultureInfo.InvariantCulture,
+                    DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
+                    out var parsed))
+            {
+                return false;
+            }
+            unixSeconds = parsed.ToUnixTimeMilliseconds() / 1000.0;
+            return true;
         }
 
         /// <summary>
@@ -933,56 +1293,72 @@ namespace AuthForge
             }
         }
 
+        /// <summary>What a signed session response is applied as.</summary>
+        private enum SessionUpdate
+        {
+            /// <summary><c>/auth/validate</c> from <see cref="Login"/>: a new session.</summary>
+            Login,
+            /// <summary><c>/auth/heartbeat</c>: continues the session; variables kept unless resent.</summary>
+            CheckIn,
+            /// <summary><c>/auth/renew</c>: replaces the session and both variable maps.</summary>
+            Renewal,
+        }
+
         /// <summary>
-        /// Stores a verified session. With <paramref name="expectedGeneration"/>
-        /// (heartbeat refresh) the write is skipped if the session was logged out
-        /// or replaced since the request started; without it (validate) a new
-        /// session generation begins.
+        /// Stores a verified session and the clocks at its receipt. A login starts a new
+        /// session generation; a check-in or renewal (<paramref name="expectedGeneration"/>) is
+        /// skipped if the session was logged out or replaced since its request started.
         /// </summary>
         private void ApplySignedResponse(
             Dictionary<string, JsonElement> responseObj,
             string expectedNonce,
             string? licenseKey,
-            string context,
-            int? expectedGeneration = null,
-            string? sentHwid = null)
+            SessionUpdate update,
+            int? expectedGeneration = null)
         {
-            var parsed = ParseSignedValidateResponse(responseObj, expectedNonce, sentHwid, licenseKey);
-            _ = context;
+            var receivedWall = WallClock();
+            var receivedMono = MonotonicClock();
+            // Login and renewal payloads are signed with the request's hwid and licenseKey.
+            var bound = update != SessionUpdate.CheckIn;
+            var parsed = ParseSignedValidateResponse(
+                responseObj,
+                expectedNonce,
+                bound ? _hwid : null,
+                bound ? licenseKey : null,
+                receivedWall);
 
             lock (_lock)
             {
-                if (expectedGeneration is null)
+                if (update == SessionUpdate.Login)
                 {
                     _sessionGeneration++;
+                    _licenseKey = licenseKey;
                 }
-                else if (expectedGeneration.Value != _sessionGeneration)
+                else if (expectedGeneration != _sessionGeneration)
                 {
                     return;
                 }
 
-                if (licenseKey is not null)
-                {
-                    _licenseKey = licenseKey;
-                }
-
                 _sessionToken = parsed.SessionToken;
                 _sessionExpiresIn = parsed.ExpiresIn;
+                _sessionLifetime = parsed.Lifetime;
+                _receivedWall = receivedWall;
+                _receivedMono = receivedMono;
                 _lastNonce = expectedNonce;
                 _rawPayloadB64 = parsed.RawPayloadB64;
                 _signature = parsed.Signature;
                 _keyId = parsed.KeyId;
                 _sessionData = ConvertToObjectMap(parsed.PayloadJson);
-                // Check-in responses carry no variables: a refresh keeps the ones from
-                // login unless the payload sends a new set. A login always replaces them.
-                var isRefresh = expectedGeneration is not null;
+                // Check-in responses carry no variables: a check-in keeps the ones it has
+                // unless the payload sends a new set. A login or renewal always replaces them.
+                var keepUnlessResent = update == SessionUpdate.CheckIn;
                 var hasAppVariables = parsed.PayloadJson.TryGetValue("appVariables", out var appVarsElement);
-                if (hasAppVariables || !isRefresh)
+                if (hasAppVariables || !keepUnlessResent)
                 {
                     _appVariables = hasAppVariables ? ConvertJsonElementObject(appVarsElement) : null;
                 }
                 var hasLicenseVariables = parsed.PayloadJson.TryGetValue("licenseVariables", out var licenseVarsElement);
-                if (hasLicenseVariables || !isRefresh)
+                if (hasLicenseVariables || !keepUnlessResent)
                 {
                     _licenseVariables = hasLicenseVariables ? ConvertJsonElementObject(licenseVarsElement) : null;
                 }
@@ -1684,6 +2060,9 @@ namespace AuthForge
             _licenseKey = null;
             _sessionToken = null;
             _sessionExpiresIn = null;
+            _sessionLifetime = 0;
+            _receivedWall = 0;
+            _receivedMono = 0;
             _lastNonce = null;
             _rawPayloadB64 = null;
             _signature = null;
@@ -1694,8 +2073,15 @@ namespace AuthForge
             _authenticated = false;
             _sessionKind = null;
             _offlineLicense = null;
+            _offlineExpiresAt = null;
         }
 
+        /// <summary>
+        /// Whether the client holds a session that is still valid now: an online session
+        /// whose lifetime has not run out (judged on both clocks, see <see cref="AutoRenew"/>),
+        /// or an offline license file that has not expired. A pure query: it never ends the
+        /// session, sends a request or calls <see cref="OnFailure"/>.
+        /// </summary>
         public bool IsAuthenticated()
         {
             lock (_lock)
@@ -1703,9 +2089,11 @@ namespace AuthForge
                 switch (_sessionKind)
                 {
                     case SessionKind.Online:
-                        return _authenticated && !string.IsNullOrEmpty(_sessionToken);
+                        return _authenticated && !string.IsNullOrEmpty(_sessionToken) && SessionLeftLocked() > 0;
                     case SessionKind.Offline:
-                        return _authenticated && _offlineLicense != null;
+                        return _authenticated
+                            && _offlineLicense != null
+                            && (_offlineExpiresAt is null || WallClock() < _offlineExpiresAt.Value);
                     case null:
                         return false;
                     default:

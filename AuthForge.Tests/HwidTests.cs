@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text.Json;
+using Microsoft.Win32;
 using Xunit;
 
 namespace AuthForge.Tests;
@@ -85,6 +86,130 @@ public class HwidTests
     {
         var client = new AuthForgeClient("test-app", "s", TestPublicKey, apiBaseUrl: "http://127.0.0.1", hwidOverride: "  tg:123  ");
         Assert.Equal("tg:123", client.GetHwid());
+        Assert.Equal("override", client.HwidSource);
+    }
+
+    [Fact]
+    public void HwidOverride_DoesNotReadTheMachineId()
+    {
+        var (client, warnings) = Construct(() => throw new InvalidOperationException("must not be read"), hwidOverride: "tg:123");
+        Assert.Equal("override", client.HwidSource);
+        Assert.Empty(warnings);
+    }
+
+    [Fact]
+    public void MachineId_IsTheHwidSource_WithoutAWarning()
+    {
+        const string machineId = "3f2504e0-4f89-11d3-9a0c-0305e82c3301";
+        var (client, warnings) = Construct(() => (machineId, null));
+        Assert.Equal("machine-id", client.HwidSource);
+        Assert.Equal(AuthForgeClient.HwidFromMachineId("test-app", machineId), client.GetHwid());
+        Assert.Empty(warnings);
+    }
+
+    [Fact]
+    public void UnreadableMachineId_FallsBackToTheLegacyFingerprint_WithOneWarning()
+    {
+        var (client, warnings) = Construct(() => (null, "ioreg did not finish within 5 s"));
+        Assert.Equal("legacy", client.HwidSource);
+        Assert.Matches("^[0-9a-f]{64}$", client.GetHwid());
+        Assert.Equal(
+            new[] { "AuthForge: could not read the OS machine id (ioreg did not finish within 5 s); using the legacy fingerprint as the HWID" },
+            warnings);
+    }
+
+    [Fact]
+    public void MachineIdReadThatThrows_FallsBackWithTheReason()
+    {
+        var (client, warnings) = Construct(() => throw new InvalidOperationException("boom"));
+        Assert.Equal("legacy", client.HwidSource);
+        Assert.Equal(
+            new[] { "AuthForge: could not read the OS machine id (unexpected error: InvalidOperationException); using the legacy fingerprint as the HWID" },
+            warnings);
+    }
+
+    private static (AuthForgeClient Client, List<string> Warnings) Construct(
+        Func<(string? Id, string? Failure)> reader,
+        string? hwidOverride = null)
+    {
+        var warnings = new List<string>();
+        AuthForgeClient.MachineIdReaderForTests = reader;
+        AuthForgeClient.ConstructionWarnHookForTests = warnings.Add;
+        try
+        {
+            var client = new AuthForgeClient("test-app", "s", TestPublicKey, apiBaseUrl: "http://127.0.0.1", hwidOverride: hwidOverride);
+            return (client, warnings);
+        }
+        finally
+        {
+            AuthForgeClient.MachineIdReaderForTests = null;
+            AuthForgeClient.ConstructionWarnHookForTests = null;
+        }
+    }
+
+    /// <summary>A client built with the real machine id read, and the warnings it wrote.</summary>
+    private static (AuthForgeClient Client, List<string> Warnings) ConstructLive(string appId)
+    {
+        var warnings = new List<string>();
+        AuthForgeClient.ConstructionWarnHookForTests = warnings.Add;
+        try
+        {
+            return (new AuthForgeClient(appId, "s", TestPublicKey, apiBaseUrl: "http://127.0.0.1"), warnings);
+        }
+        finally
+        {
+            AuthForgeClient.ConstructionWarnHookForTests = null;
+        }
+    }
+
+    [Fact]
+    public void LiveWindows_HwidMatchesTheRegistryMachineGuid()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return; // Live check only runs on Windows.
+        }
+
+        // Read through the managed registry API, independently of the SDK's RegGetValueW call.
+        using var hive = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+        using var key = hive.OpenSubKey(@"SOFTWARE\Microsoft\Cryptography");
+        var machineId = AuthForgeClient.NormalizeMachineId(key?.GetValue("MachineGuid") as string);
+        Assert.NotNull(machineId);
+
+        const string appId = "live-test-app";
+        var (client, warnings) = ConstructLive(appId);
+        Assert.Equal("machine-id", client.HwidSource);
+        Assert.Empty(warnings);
+        Assert.Equal(AuthForgeClient.HwidFromMachineId(appId, machineId!), client.GetHwid());
+    }
+
+    [Fact]
+    public void LiveLinux_HwidMatchesTheMachineIdFile()
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            return; // Live check only runs on Linux.
+        }
+
+        string? machineId = null;
+        foreach (var path in new[] { "/etc/machine-id", "/var/lib/dbus/machine-id" })
+        {
+            machineId = File.Exists(path) ? AuthForgeClient.NormalizeMachineId(File.ReadAllText(path)) : null;
+            if (machineId is not null)
+            {
+                break;
+            }
+        }
+        if (machineId is null)
+        {
+            return; // No machine id on this host (some containers): nothing to compare.
+        }
+
+        const string appId = "live-test-app";
+        var (client, warnings) = ConstructLive(appId);
+        Assert.Equal("machine-id", client.HwidSource);
+        Assert.Empty(warnings);
+        Assert.Equal(AuthForgeClient.HwidFromMachineId(appId, machineId), client.GetHwid());
     }
 
     [Fact]
@@ -122,9 +247,12 @@ public class HwidTests
         Assert.NotNull(machineId);
 
         const string appId = "live-test-app";
-        var first = new AuthForgeClient(appId, "s", TestPublicKey, apiBaseUrl: "http://127.0.0.1").GetHwid();
+        var (client, warnings) = ConstructLive(appId);
+        var first = client.GetHwid();
         var second = new AuthForgeClient(appId, "s", TestPublicKey, apiBaseUrl: "http://127.0.0.1").GetHwid();
         Assert.Equal(first, second);
+        Assert.Equal("machine-id", client.HwidSource);
+        Assert.Empty(warnings);
         Assert.Equal(AuthForgeClient.HwidFromMachineId(appId, machineId!), first);
     }
 }

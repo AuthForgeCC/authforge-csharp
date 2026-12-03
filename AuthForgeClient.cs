@@ -129,6 +129,11 @@ namespace AuthForge
         private double _receivedMono;
         private AuthForgeFailure? _lastFailure;
         private readonly string _hwid;
+        private readonly string _hwidSource;
+
+        internal const string HwidSourceMachineId = "machine-id";
+        internal const string HwidSourceLegacy = "legacy";
+        internal const string HwidSourceOverride = "override";
 
         private const int MinSessionTtlSeconds = 3600;
         private const int MaxSessionTtlSeconds = 604800;
@@ -231,6 +236,15 @@ namespace AuthForge
                 }
             }
         }
+
+        /// <summary>
+        /// Where the HWID in use came from: <c>"machine-id"</c> (the OS machine id: Windows
+        /// MachineGuid, macOS IOPlatformUUID, Linux /etc/machine-id), <c>"legacy"</c> (the
+        /// pre-2.0 fingerprint, used only when the machine id could not be read; a one-line
+        /// stderr warning at construction names the reason) or <c>"override"</c>
+        /// (<c>hwidOverride</c>).
+        /// </summary>
+        public string HwidSource => _hwidSource;
 
         private readonly IReadOnlyList<Ed25519PublicKeyParameters> _verifyPublicKeys;
 
@@ -426,7 +440,7 @@ namespace AuthForge
                 verifyKeys.Add(new Ed25519PublicKeyParameters(publicKeyBytes, 0));
             }
             _verifyPublicKeys = verifyKeys;
-            _hwid = ResolveHwid(hwidOverride);
+            _hwid = ResolveHwid(hwidOverride, out _hwidSource);
 
             // A session lasts its TTL; checking less often than twice per TTL lets it run
             // out between two checks (each lapse then costs a renewal, or ends the session).
@@ -1533,18 +1547,43 @@ namespace AuthForge
         private static readonly Regex IoregPlatformUuidRegex = new Regex("\"IOPlatformUUID\"\\s*=\\s*\"([^\"]+)\"", RegexOptions.CultureInvariant);
         private static readonly char[] AsciiWhitespace = { ' ', '\t', '\r', '\n' };
 
-        private string ComputeHwid()
+        private string ComputeHwid(out string source)
         {
-            string machineId;
+            string? machineId;
+            string? failure;
             try
             {
-                machineId = ReadOsMachineId() ?? ("legacy:" + ComputeLegacyFingerprint());
+                var reader = MachineIdReaderForTests;
+                (machineId, failure) = reader is not null ? reader() : ReadOsMachineId();
             }
-            catch
+            catch (Exception ex)
             {
-                machineId = "legacy:" + ComputeLegacyFingerprint();
+                machineId = null;
+                failure = "unexpected error: " + ex.GetType().Name;
             }
-            return HwidFromMachineId(AppId, machineId);
+
+            if (machineId is not null)
+            {
+                source = HwidSourceMachineId;
+                return HwidFromMachineId(AppId, machineId);
+            }
+
+            // The legacy fingerprint changes with network adapters and disks, so a device on
+            // it can lose its seat: say so once, with the reason, instead of falling back silently.
+            source = HwidSourceLegacy;
+            WarnAtConstruction(
+                $"AuthForge: could not read the OS machine id ({failure ?? "no reason given"}); using the legacy fingerprint as the HWID");
+            return HwidFromMachineId(AppId, "legacy:" + ComputeLegacyFingerprint());
+        }
+
+        [ThreadStatic]
+        private static Func<(string? Id, string? Failure)>? _machineIdReaderForTests;
+
+        /// <summary>Test hook: replaces the OS machine id read for clients constructed on this thread.</summary>
+        internal static Func<(string? Id, string? Failure)>? MachineIdReaderForTests
+        {
+            get => _machineIdReaderForTests;
+            set => _machineIdReaderForTests = value;
         }
 
         /// <summary>Derive the HWID from an already-normalized machine id (or a <c>legacy:</c> fallback id).</summary>
@@ -1601,7 +1640,11 @@ namespace AuthForge
             return match.Success ? match.Groups[1].Value : null;
         }
 
-        /// <summary>Extract MachineGuid from <c>reg.exe query ... /v MachineGuid</c> output.</summary>
+        /// <summary>
+        /// Extract MachineGuid from <c>reg.exe query ... /v MachineGuid</c> output. The SDK
+        /// itself reads the registry directly (<see cref="ReadWindowsMachineGuid"/>); this parser
+        /// stays so the shared <c>hwid_vectors.json</c> cases keep being checked.
+        /// </summary>
         internal static string? ParseRegQueryMachineGuid(string? output)
         {
             if (output is null)
@@ -1623,62 +1666,137 @@ namespace AuthForge
             return null;
         }
 
-        private static string? ReadOsMachineId()
+        private const int IoregRetryTimeoutMs = 5000;
+
+        /// <summary>
+        /// Reads the OS machine id: (normalized id, null), or (null, why it could not be read).
+        /// </summary>
+        private static (string? Id, string? Failure) ReadOsMachineId()
+        {
+            if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
+            {
+                // ioreg can be slow right after boot or under load: one more try, with a
+                // longer deadline, before falling back.
+                var (id, _) = ReadIoregPlatformUuid(MachineIdCommandTimeoutMs);
+                return id is not null ? (id, null) : ReadIoregPlatformUuid(IoregRetryTimeoutMs);
+            }
+
+            if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
+            {
+                foreach (var file in LinuxMachineIdPaths)
+                {
+                    try
+                    {
+                        var id = NormalizeMachineId(System.IO.File.ReadAllText(file));
+                        if (id != null)
+                        {
+                            return (id, null);
+                        }
+                    }
+                    catch
+                    {
+                        // Missing or unreadable: try the next source.
+                    }
+                }
+
+                return (null, string.Join(" and ", LinuxMachineIdPaths) + " are missing, unreadable or not a valid id");
+            }
+
+            if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+            {
+                return ReadWindowsMachineGuid();
+            }
+
+            return (null, "no machine id source on " + RuntimeInformation.OSDescription);
+        }
+
+        private static (string? Id, string? Failure) ReadIoregPlatformUuid(int timeoutMs)
+        {
+            var output = RunMachineIdCommand("/usr/sbin/ioreg", "-rd1 -c IOPlatformExpertDevice", timeoutMs, out var failure);
+            if (output is null)
+            {
+                return (null, failure);
+            }
+
+            var id = NormalizeMachineId(ParseIoregPlatformUuid(output));
+            return id is not null ? (id, null) : (null, "ioreg printed no valid IOPlatformUUID");
+        }
+
+        private const int ErrorSuccess = 0;
+        private const int ErrorInvalidParameter = 87;
+        private const uint RrfRtRegSz = 0x00000002;
+        private const uint RrfSubkeyWow6464Key = 0x00010000;
+        private const int KeyQueryValue = 0x0001;
+        private const int KeyWow6464Key = 0x0100;
+        private static readonly IntPtr HkeyLocalMachine = new IntPtr(unchecked((int)0x80000002));
+        private const string CryptographyKey = @"SOFTWARE\Microsoft\Cryptography";
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        private static extern int RegGetValueW(
+            IntPtr hkey,
+            string? lpSubKey,
+            string lpValue,
+            uint dwFlags,
+            IntPtr pdwType,
+            [Out] char[] pvData,
+            ref uint pcbData);
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        private static extern int RegOpenKeyExW(IntPtr hKey, string lpSubKey, int ulOptions, int samDesired, out IntPtr phkResult);
+
+        [DllImport("advapi32.dll", ExactSpelling = true)]
+        private static extern int RegCloseKey(IntPtr hKey);
+
+        /// <summary>
+        /// HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid from the 64-bit registry view (also
+        /// from a 32-bit process), read with RegGetValueW: no reg.exe child process.
+        /// </summary>
+        private static (string? Id, string? Failure) ReadWindowsMachineGuid()
         {
             try
             {
-                if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
+                var buffer = new char[256];
+                var size = (uint)(buffer.Length * sizeof(char));
+                var rc = RegGetValueW(
+                    HkeyLocalMachine, CryptographyKey, "MachineGuid", RrfRtRegSz | RrfSubkeyWow6464Key, IntPtr.Zero, buffer, ref size);
+                if (rc == ErrorInvalidParameter)
                 {
-                    return NormalizeMachineId(ParseIoregPlatformUuid(
-                        RunMachineIdCommand("/usr/sbin/ioreg", "-rd1 -c IOPlatformExpertDevice")));
-                }
-
-                if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
-                {
-                    foreach (var file in LinuxMachineIdPaths)
+                    // RRF_SUBKEY_WOW6464KEY needs Windows 10; before it, open the key in the
+                    // 64-bit view first.
+                    size = (uint)(buffer.Length * sizeof(char));
+                    rc = RegOpenKeyExW(HkeyLocalMachine, CryptographyKey, 0, KeyQueryValue | KeyWow6464Key, out var key);
+                    if (rc == ErrorSuccess)
                     {
                         try
                         {
-                            var id = NormalizeMachineId(System.IO.File.ReadAllText(file));
-                            if (id != null)
-                            {
-                                return id;
-                            }
+                            rc = RegGetValueW(key, null, "MachineGuid", RrfRtRegSz, IntPtr.Zero, buffer, ref size);
                         }
-                        catch
+                        finally
                         {
-                            // Missing or unreadable: try the next source.
+                            RegCloseKey(key);
                         }
                     }
-
-                    return null;
                 }
 
-                if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+                if (rc != ErrorSuccess)
                 {
-                    var systemRoot = Environment.GetEnvironmentVariable("SystemRoot");
-                    if (string.IsNullOrEmpty(systemRoot))
-                    {
-                        systemRoot = @"C:\Windows";
-                    }
-                    var regExe = System.IO.Path.Combine(systemRoot, "System32", "reg.exe");
-                    var output = RunMachineIdCommand(
-                        regExe,
-                        "query \"HKLM\\SOFTWARE\\Microsoft\\Cryptography\" /v MachineGuid /reg:64");
-                    return NormalizeMachineId(ParseRegQueryMachineGuid(output));
+                    return (null, $"reading MachineGuid from the registry failed (error {rc})");
                 }
-            }
-            catch
-            {
-                // Fall through to the legacy fingerprint.
-            }
 
-            return null;
+                var length = (int)Math.Min(size / sizeof(char), (uint)buffer.Length);
+                var id = NormalizeMachineId(new string(buffer, 0, length).TrimEnd('\0'));
+                return id is not null ? (id, null) : (null, "MachineGuid in the registry is not a valid id");
+            }
+            catch (Exception ex)
+            {
+                return (null, "reading MachineGuid from the registry failed (" + ex.GetType().Name + ")");
+            }
         }
 
-        /// <summary>Runs a command and returns its full stdout, or <c>null</c> on any failure.</summary>
-        private static string? RunMachineIdCommand(string fileName, string arguments)
+        /// <summary>Runs a command and returns its full stdout, or <c>null</c> and the reason.</summary>
+        private static string? RunMachineIdCommand(string fileName, string arguments, int timeoutMs, out string? failure)
         {
+            var name = System.IO.Path.GetFileName(fileName);
             try
             {
                 var startInfo = new ProcessStartInfo
@@ -1694,6 +1812,7 @@ namespace AuthForge
                 using var process = Process.Start(startInfo);
                 if (process is null)
                 {
+                    failure = name + " could not be started";
                     return null;
                 }
 
@@ -1701,7 +1820,7 @@ namespace AuthForge
                 // Stderr is drained and discarded.
                 var stdoutTask = process.StandardOutput.ReadToEndAsync();
                 _ = process.StandardError.ReadToEndAsync();
-                if (!process.WaitForExit(MachineIdCommandTimeoutMs))
+                if (!process.WaitForExit(timeoutMs))
                 {
                     try
                     {
@@ -1712,18 +1831,28 @@ namespace AuthForge
                         // Ignore kill failures.
                     }
 
+                    failure = $"{name} did not finish within {timeoutMs / 1000} s";
                     return null;
                 }
 
-                if (!stdoutTask.Wait(MachineIdCommandTimeoutMs))
+                if (!stdoutTask.Wait(timeoutMs))
                 {
+                    failure = $"{name} did not finish within {timeoutMs / 1000} s";
                     return null;
                 }
 
-                return process.ExitCode == 0 ? stdoutTask.Result : null;
+                if (process.ExitCode != 0)
+                {
+                    failure = $"{name} exited with code {process.ExitCode}";
+                    return null;
+                }
+
+                failure = null;
+                return stdoutTask.Result;
             }
-            catch
+            catch (Exception ex)
             {
+                failure = $"{name} could not be run ({ex.GetType().Name})";
                 return null;
             }
         }
@@ -1743,10 +1872,15 @@ namespace AuthForge
             return ToHexLower(hash);
         }
 
-        private string ResolveHwid(string? hwidOverride)
+        private string ResolveHwid(string? hwidOverride, out string source)
         {
             var trimmed = (hwidOverride ?? string.Empty).Trim();
-            return trimmed.Length > 0 ? trimmed : ComputeHwid();
+            if (trimmed.Length > 0)
+            {
+                source = HwidSourceOverride;
+                return trimmed;
+            }
+            return ComputeHwid(out source);
         }
 
         private string SafeMacAddress()

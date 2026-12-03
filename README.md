@@ -95,6 +95,7 @@ var client = new AuthForgeClient(
 | `onFailure` | Action\<string, Exception?\> | `null` | Callback for every reported failure (`login_failed`, `heartbeat_failed`, `offline_login_failed`); see [Failure Handling](#failure-handling). Optional: without it the SDK does not exit unless `ExitOnFailure` is set |
 | `requestTimeout` | int | `15` | HTTP request timeout in seconds |
 | `ttlSeconds` | int? | `null` (server default: 86400, 24h) | Requested grace period duration in seconds (the session token lifetime). Server clamps to `[3600, 604800]` (1h to 7d); preserved across online check-in refreshes and sent on renewals. |
+| `hwidOverride` | string? | `null` | Optional custom hardware/subject identifier. When set to a non-empty value, the SDK uses it instead of the machine-derived HWID. |
 
 Properties:
 
@@ -104,7 +105,6 @@ Properties:
 | `ExitOnFailure` | bool (get/set) | `false` | `true` restores 2.0.1: `Environment.Exit(1)` when a failure has no `onFailure` or `onFailure` throws. With `false` the SDK never exits the process. |
 | `LastFailure` | `AuthForgeFailure?` (get) | `null` | The last reported failure: `Reason` (`login_failed`, `heartbeat_failed`, `offline_login_failed`), `Code` (`invalid_key`, `network_error`, `session_expired`, ...) and `Exception`. Recorded before `onFailure` runs, with or without one; a successful `Login()`, `LoginFromFile()` or `ActivateOffline()` clears it, `Logout()` does not. |
 | `HwidSource` | string (get) | | Where the HWID came from: `machine-id`, `legacy` (the fallback fingerprint, see [Hardware ID](#hardware-id)) or `override` (`hwidOverride`). |
-| `hwidOverride` | string? | `null` | Optional custom hardware/subject identifier. When set to a non-empty value, the SDK uses it instead of the machine-derived HWID. |
 
 ### Identity-based binding example (Telegram/Discord)
 

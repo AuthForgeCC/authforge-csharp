@@ -1,5 +1,33 @@
 # Changelog
 
+## Unreleased
+
+### Behaviour changes
+
+- **The SDK no longer exits the process by default.** Without an `onFailure` callback, a failed `Login()` returns `false` and writes nothing, and a background check that ends the session makes `IsAuthenticated()` false and writes `AuthForge: session ended (<code>)` to stderr. Up to 2.0.1 both called `Environment.Exit(1)`. An `onFailure` that throws is now ignored (2.0.1 exited). `ExitOnFailure = true` restores 2.0.1 exactly. Apps that relied on the exit must check `Login()`'s result and `IsAuthenticated()`, or set `ExitOnFailure`.
+- **Sessions renew themselves (`AutoRenew`, on by default).** In the default mode the SDK now sends one check-in (`/auth/heartbeat`, billed as a check-in: 10 = 1 credit) when a fifth of the session is left, or two `heartbeatInterval`s if that is more, and renews a session that has lapsed with `POST /auth/renew` (1 credit, like a login; it never takes a seat). With online check-ins, a check-in answered `session_expired` (a token past its end, or signed with a rotated secret), or a transient failure once the session's lifetime is over, renews instead of ending the session. A renewal replaces the session and both variable maps. `AutoRenew = false` keeps 2.0.1's behaviour: no request after login in the default mode, and the session ends with its TTL. Needs the `/auth/renew` route on the server; against a server without it, a session ends at the end of its lifetime as before.
+- **`SelfBan()` no longer blocks the IP address by default.** `blacklistIp` defaults to `false`, as on the server; pass `blacklistIp: true` to block it. One address is often a whole office, school or carrier NAT.
+- **A plain `http://` `apiBaseUrl` is refused** at construction (`ArgumentException`) unless the host is `127.0.0.1`, `::1` or `localhost`: the app secret and license key travel in request bodies.
+- **A session's lifetime is judged on the wall and the monotonic clock.** The lifetime is the signed expiry (the license's expiry, if earlier) minus the signed issue time, counted from receipt on both clocks, whichever has moved further: a clock that is off by a constant no longer shortens a session, and setting the clock back no longer stretches one. `IsAuthenticated()` is false once an online session's lifetime is over, or an offline file's `expiresAt` has passed, without waiting for the next background check. A signed response with no lifetime left is refused as `session_expired` (also in `ValidateLicense()`'s `ErrorCode`).
+
+### Added
+
+- `LastFailure`: the last failure reported (`AuthForgeFailure` with `Reason`, `Code` and `Exception`), recorded before `onFailure` runs, with or without a callback. A successful `Login()`, `LoginFromFile()` or `ActivateOffline()` clears it; `Logout()` does not.
+- `HwidSource`: `machine-id`, `legacy` or `override`. When the OS machine id cannot be read, the client writes `AuthForge: could not read the OS machine id (<reason>); using the legacy fingerprint as the HWID` once at construction.
+- A `heartbeatInterval` of half the session TTL or more writes `AuthForge: heartbeatInterval <n>s is at least half the session TTL <ttl>s; sessions may lapse between background checks` at construction.
+- Tests run the shared cross-SDK session scenarios (`session_scenario_vectors.json`) against a local socket server, and check the HWID against the registry on Windows and `/etc/machine-id` on Linux. CI runs on Linux, Windows and macOS, builds the `netstandard2.0` target on its own and fails on a known vulnerable package.
+
+### Fixes
+
+- **The retry after a lost response sends a fresh nonce.** The single retry when no HTTP response arrived resent the nonce of the lost attempt, which the server refuses as `replay_detected` when it had recorded it; every attempt now carries a new nonce, and the response is checked against the nonce of the attempt that produced it.
+- **Check-in responses must be signed for this device and license.** A check-in response whose signed `hwid` or `licenseKey` differs from the session's is refused as `signature_mismatch`, as login responses already were.
+- **Windows reads `MachineGuid` without starting `reg.exe`.** The SDK calls `RegGetValueW` (advapi32) on the 64-bit registry view instead of running `reg.exe` found through `%SystemRoot%`, which a launcher could point elsewhere. The HWID value is unchanged.
+- On macOS, a failed or slow `ioreg` is tried once more with a 5 s deadline before the legacy fallback.
+
+### Docs
+
+- The README states the targets (`netstandard2.0` for .NET Framework 4.6.2+ and Unity, `net6.0`), that trimming and NativeAOT are not supported, and that the tests run on net6.0; it no longer says online check-ins detect concurrent use (they pick up a revocation, an expiry or a device reset, not two copies on one device ID), and it explains cloned machines and images.
+
 ## 2.0.1
 
 ### Fixes

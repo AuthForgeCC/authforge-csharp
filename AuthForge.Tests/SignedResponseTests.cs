@@ -187,6 +187,63 @@ public class SignedResponseTests
         Assert.Equal("session.heartbeat.token", harness.Client.GetSessionData()!["sessionToken"]!.ToString());
     }
 
+    [Theory]
+    [InlineData("hwid")]
+    [InlineData("licenseKey")]
+    public void Heartbeat_ForAnotherDeviceOrLicense_IsSignatureMismatch(string field)
+    {
+        using var api = new FakeApi(request => request.Path == "/auth/heartbeat"
+            ? Signed(HeartbeatPayload(request, p => p[field] = "someone-else"))
+            : Signed(ValidatePayload(request)));
+        using var harness = new Harness(api.BaseUrl);
+
+        Assert.True(harness.Client.Login(LicenseKey));
+        Assert.False(harness.Client.HeartbeatTick());
+
+        var (reason, error) = Assert.Single(harness.Failures);
+        Assert.Equal("heartbeat_failed", reason);
+        Assert.Equal("signature_mismatch", Assert.IsType<AuthForgeException>(error).Code);
+        Assert.False(harness.Client.IsAuthenticated());
+    }
+
+    [Fact]
+    public void Heartbeat_SignedForThisSession_IsAccepted()
+    {
+        using var api = new FakeApi(request => request.Path == "/auth/heartbeat"
+            ? Signed(HeartbeatPayload(request, p =>
+            {
+                p["hwid"] = request.Body["hwid"].GetString();
+                p["licenseKey"] = LicenseKey;
+            }))
+            : Signed(ValidatePayload(request)));
+        using var harness = new Harness(api.BaseUrl);
+
+        Assert.True(harness.Client.Login(LicenseKey));
+        Assert.True(harness.Client.HeartbeatTick());
+        Assert.Empty(harness.Failures);
+    }
+
+    [Fact]
+    public void SelfBan_BlocksTheIpOnlyWhenAsked()
+    {
+        using var api = new FakeApi(request => request.Path == "/auth/selfban"
+            ? (200, "{\"status\":\"ok\"}")
+            : Signed(ValidatePayload(request)));
+        using var harness = new Harness(api.BaseUrl);
+
+        harness.Client.SelfBan(licenseKey: LicenseKey);
+        harness.Client.SelfBan(licenseKey: LicenseKey, blacklistIp: true);
+        Assert.True(harness.Client.Login(LicenseKey));
+        harness.Client.SelfBan();
+
+        var bans = api.Requests.Where(r => r.Path == "/auth/selfban").ToList();
+        Assert.Equal(3, bans.Count);
+        Assert.False(bans[0].Body["blacklistIp"].GetBoolean());
+        Assert.True(bans[1].Body["blacklistIp"].GetBoolean());
+        Assert.False(bans[2].Body["blacklistIp"].GetBoolean());
+        Assert.All(bans, b => Assert.True(b.Body["blacklistHwid"].GetBoolean()));
+    }
+
     [Fact]
     public void SdkHeaderValue_MatchesCsprojVersion()
     {

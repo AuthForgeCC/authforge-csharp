@@ -405,12 +405,21 @@ namespace AuthForge
                 throw new ArgumentException("heartbeat_interval must be >= 10", nameof(heartbeatInterval));
             }
 
+            var baseUrl = (apiBaseUrl ?? string.Empty).TrimEnd('/');
+            if (!IsAllowedApiBaseUrl(baseUrl))
+            {
+                // The app secret and the license key travel in request bodies.
+                throw new ArgumentException(
+                    "api_base_url must use https; http is accepted only for 127.0.0.1, ::1 or localhost",
+                    nameof(apiBaseUrl));
+            }
+
             AppId = appId;
             PublicKeys = keyList;
             PublicKey = keyList[0];
             OnlineHeartbeat = onlineHeartbeat;
             HeartbeatInterval = heartbeatInterval;
-            ApiBaseUrl = (apiBaseUrl ?? string.Empty).TrimEnd('/');
+            ApiBaseUrl = baseUrl;
             OnFailure = onFailure;
             RequestTimeout = requestTimeout;
             TtlSeconds = ttlSeconds.HasValue && ttlSeconds.Value > 0 ? ttlSeconds : null;
@@ -452,6 +461,22 @@ namespace AuthForge
                 WarnAtConstruction(
                     $"AuthForge: heartbeatInterval {HeartbeatInterval}s is at least half the session TTL {ttl}s; sessions may lapse between background checks");
             }
+        }
+
+        /// <summary>
+        /// <c>https://</c> anywhere; plain <c>http://</c> only to this machine (a local test
+        /// server). Other values are left to fail at the first request, as before.
+        /// </summary>
+        internal static bool IsAllowedApiBaseUrl(string baseUrl)
+        {
+            if (!Uri.TryCreate(baseUrl, UriKind.Absolute, out var uri)
+                || !string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            var host = uri.Host.Trim('[', ']').ToLowerInvariant();
+            return host == "127.0.0.1" || host == "::1" || host == "localhost";
         }
 
         [ThreadStatic]
@@ -608,12 +633,20 @@ namespace AuthForge
             }
         }
 
+        /// <summary>
+        /// Tamper response: asks <c>/auth/selfban</c> to blacklist this HWID (and, when
+        /// <paramref name="blacklistIp"/> is <c>true</c>, the caller's IP address) and, with a
+        /// session, to revoke the license. <paramref name="blacklistIp"/> defaults to
+        /// <c>false</c>, as on the server: one IP address is often a whole office, school or
+        /// carrier NAT, so blocking it can lock out other customers. Failures throw; this never
+        /// calls <see cref="OnFailure"/> or exits.
+        /// </summary>
         public Dictionary<string, object?> SelfBan(
             string? licenseKey = null,
             string? sessionToken = null,
             bool revokeLicense = true,
             bool blacklistHwid = true,
-            bool blacklistIp = true)
+            bool blacklistIp = false)
         {
             string? currentSessionToken;
             string? currentLicenseKey;
@@ -1326,10 +1359,10 @@ namespace AuthForge
         }
 
         /// <summary>
-        /// The server signs the <c>hwid</c> and <c>licenseKey</c> of the request it
-        /// answered. A validly signed response issued for another device or license
-        /// (for example relayed by a proxy) is refused like a bad signature. Payloads
-        /// without the field (older servers, check-ins) are not checked.
+        /// The server signs the <c>hwid</c> and <c>licenseKey</c> of the request it answered
+        /// (for a check-in, the session's). A validly signed response issued for another
+        /// device or license (for example relayed by a proxy) is refused like a bad
+        /// signature. Payloads without the field (older servers) are not checked.
         /// </summary>
         private static void RequireRequestEcho(Dictionary<string, JsonElement> payloadJson, string field, string? sent)
         {
@@ -1375,14 +1408,9 @@ namespace AuthForge
         {
             var receivedWall = WallClock();
             var receivedMono = MonotonicClock();
-            // Login and renewal payloads are signed with the request's hwid and licenseKey.
-            var bound = update != SessionUpdate.CheckIn;
-            var parsed = ParseSignedValidateResponse(
-                responseObj,
-                expectedNonce,
-                bound ? _hwid : null,
-                bound ? licenseKey : null,
-                receivedWall);
+            // Every session payload is signed with this device's hwid and the session's
+            // licenseKey: one for another device or license is refused as signature_mismatch.
+            var parsed = ParseSignedValidateResponse(responseObj, expectedNonce, _hwid, licenseKey, receivedWall);
 
             lock (_lock)
             {

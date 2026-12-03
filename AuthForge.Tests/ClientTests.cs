@@ -27,6 +27,32 @@ public class ClientTests
         Assert.False(client.IsAuthenticated());
     }
 
+    [Theory]
+    [InlineData("http://auth.example.com")]
+    [InlineData("http://192.168.1.10:8080")]
+    [InlineData("HTTP://auth.authforge.cc")]
+    [InlineData("http://127.0.0.2")]
+    [InlineData("http://localhost.example.com")]
+    public void Constructor_RefusesPlainHttpToAnotherMachine(string baseUrl)
+    {
+        var ex = Assert.Throws<ArgumentException>(() => new AuthForgeClient("a", "b", TestPublicKey, apiBaseUrl: baseUrl));
+        Assert.Equal("apiBaseUrl", ex.ParamName);
+    }
+
+    [Theory]
+    [InlineData("https://auth.authforge.cc")]
+    [InlineData("https://auth.example.com/")]
+    [InlineData("http://127.0.0.1")]
+    [InlineData("http://127.0.0.1:8080/")]
+    [InlineData("http://localhost:3000")]
+    [InlineData("http://LOCALHOST")]
+    [InlineData("http://[::1]:8080")]
+    public void Constructor_AcceptsHttpsAndLocalHttp(string baseUrl)
+    {
+        var client = new AuthForgeClient("a", "b", TestPublicKey, apiBaseUrl: baseUrl, hwidOverride: "test-hwid");
+        Assert.Equal(baseUrl.TrimEnd('/'), client.ApiBaseUrl);
+    }
+
     [Fact]
     public void Constructor_Default_HasOnlineHeartbeatFalse()
     {

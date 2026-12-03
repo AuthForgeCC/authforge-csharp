@@ -296,15 +296,42 @@ public class HeartbeatTests
             new[] { "AuthForge: background check failed (system_error); retrying next interval" },
             harness.Warnings);
         Assert.True(harness.Client.IsAuthenticated());
+        Assert.Equal("heartbeat_failed", harness.Client.LastFailure!.Reason);
+        Assert.Equal("system_error", harness.Client.LastFailure!.Code);
+    }
+
+    [Theory]
+    [InlineData(410, "revoked", 3600, "revoked")]
+    [InlineData(503, "system_error", -60, "session_expired")]
+    public void WithoutOnFailure_DefinitiveFailure_EndsTheSessionWithOneLine(
+        int httpStatus,
+        string code,
+        int expiresInOffset,
+        string endedWith)
+    {
+        using var server = ScriptedServer.Respond((httpStatus, FailedBody(code)));
+        using var harness = new Harness(server.BaseUrl, withOnFailure: false);
+        harness.SeedOnlineSession(expiresIn: DateTimeOffset.UtcNow.ToUnixTimeSeconds() + expiresInOffset);
+
+        Assert.False(harness.Client.HeartbeatTick());
+
+        Assert.Empty(harness.Exits);
+        Assert.Equal(new[] { $"AuthForge: session ended ({endedWith})" }, harness.Warnings);
+        Assert.False(harness.Client.IsAuthenticated());
+        var last = harness.Client.LastFailure!;
+        Assert.Equal("heartbeat_failed", last.Reason);
+        Assert.Equal(endedWith, last.Code);
+        Assert.Equal(endedWith, Assert.IsType<AuthForgeException>(last.Exception).Code);
     }
 
     [Theory]
     [InlineData(410, "revoked", 3600)]
     [InlineData(503, "system_error", -60)]
-    public void WithoutOnFailure_DefinitiveFailure_Exits(int httpStatus, string code, int expiresInOffset)
+    public void WithExitOnFailure_DefinitiveFailureWithoutOnFailure_Exits(int httpStatus, string code, int expiresInOffset)
     {
         using var server = ScriptedServer.Respond((httpStatus, FailedBody(code)));
         using var harness = new Harness(server.BaseUrl, withOnFailure: false);
+        harness.Client.ExitOnFailure = true;
         harness.SeedOnlineSession(expiresIn: DateTimeOffset.UtcNow.ToUnixTimeSeconds() + expiresInOffset);
 
         Assert.False(harness.Client.HeartbeatTick());
@@ -314,27 +341,87 @@ public class HeartbeatTests
         Assert.False(harness.Client.IsAuthenticated());
     }
 
-    [Fact]
-    public void WithoutOnFailure_LoginFailure_Exits()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void WithoutOnFailure_LoginFailure_ReturnsFalse_AndExitsOnlyWithExitOnFailure(bool exitOnFailure)
     {
         using var server = ScriptedServer.Respond((401, FailedBody("invalid_key")));
         using var harness = new Harness(server.BaseUrl, withOnFailure: false);
+        harness.Client.ExitOnFailure = exitOnFailure;
 
         Assert.False(harness.Client.Login("license-key"));
 
-        Assert.Equal(new[] { 1 }, harness.Exits);
+        Assert.Equal(exitOnFailure ? new[] { 1 } : Array.Empty<int>(), harness.Exits);
         Assert.Empty(harness.Warnings);
+        Assert.Equal("login_failed", harness.Client.LastFailure!.Reason);
+        Assert.Equal("invalid_key", harness.Client.LastFailure!.Code);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void WithoutOnFailure_LoginNetworkError_IsReportedOnce(bool exitOnFailure)
+    {
+        using var harness = new Harness($"http://127.0.0.1:{GetFreeTcpPort()}", withOnFailure: false);
+        harness.Client.ExitOnFailure = exitOnFailure;
+
+        Assert.False(harness.Client.Login("license-key"));
+
+        Assert.Equal(exitOnFailure ? new[] { 1 } : Array.Empty<int>(), harness.Exits);
+        Assert.Empty(harness.Warnings);
+        Assert.Equal("network_error", harness.Client.LastFailure!.Code);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ThrowingOnFailure_IsIgnored_UnlessExitOnFailure(bool exitOnFailure)
+    {
+        using var server = ScriptedServer.Respond((410, FailedBody("revoked")));
+        using var harness = new Harness(server.BaseUrl, onFailure: (_, _, _) => throw new InvalidOperationException("callback bug"));
+        harness.Client.ExitOnFailure = exitOnFailure;
+        harness.SeedOnlineSession();
+
+        Assert.False(harness.Client.HeartbeatTick());
+
+        Assert.Single(harness.Failures);
+        Assert.Equal(exitOnFailure ? new[] { 1 } : Array.Empty<int>(), harness.Exits);
+        Assert.Empty(harness.Warnings);
+        Assert.Equal("revoked", harness.Client.LastFailure!.Code);
     }
 
     [Fact]
-    public void WithoutOnFailure_LoginNetworkError_ExitsOnce()
+    public void LastFailure_IsRecordedBeforeOnFailure_AndClearedByLoginButNotLogout()
     {
-        using var harness = new Harness($"http://127.0.0.1:{GetFreeTcpPort()}", withOnFailure: false);
+        var validate = Vectors.Case("validate_success");
+        var failValidate = true;
+        AuthForgeFailure? seenInCallback = null;
+        using var server = ScriptedServer.Respond((403, FailedBody("revoked")));
+        server.Script = _ => failValidate
+            ? (403, FailedBody("revoked"))
+            : (200, SuccessBody(validate.Payload, validate.Signature));
+        using var harness = new Harness(server.BaseUrl, onFailure: (client, _, _) => seenInCallback = client.LastFailure);
 
+        Assert.Null(harness.Client.LastFailure);
         Assert.False(harness.Client.Login("license-key"));
+        Assert.Same(harness.Client.LastFailure, seenInCallback);
+        Assert.Equal("revoked", harness.Client.LastFailure!.Code);
 
-        Assert.Equal(new[] { 1 }, harness.Exits);
-        Assert.Empty(harness.Warnings);
+        harness.Client.Logout();
+        Assert.Equal("revoked", harness.Client.LastFailure!.Code);
+
+        failValidate = false;
+        AuthForgeClient.TestNonceOverride = "nonce-validate-001";
+        try
+        {
+            Assert.True(harness.Client.Login("license-key"));
+        }
+        finally
+        {
+            AuthForgeClient.TestNonceOverride = null;
+        }
+        Assert.Null(harness.Client.LastFailure);
     }
 
     [Theory]
@@ -931,6 +1018,9 @@ public class HeartbeatTests
 
         public Action<int>? BeforeRespond { get; set; }
 
+        /// <summary>When set, answers request <c>index</c> instead of the fixed script.</summary>
+        public Func<int, (int Status, string Body)>? Script { get; set; }
+
         private void Serve()
         {
             while (true)
@@ -964,7 +1054,7 @@ public class HeartbeatTests
                 }
 
                 BeforeRespond?.Invoke(index);
-                var (status, body) = _script[Math.Min(index, _script.Length - 1)];
+                var (status, body) = Script?.Invoke(index) ?? _script[Math.Min(index, _script.Length - 1)];
                 try
                 {
                     var buffer = Encoding.UTF8.GetBytes(body);

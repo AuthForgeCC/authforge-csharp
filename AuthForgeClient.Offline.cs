@@ -213,9 +213,10 @@ namespace AuthForge
         /// started - the file's own <c>expiresAt</c> is the only clock. Online
         /// <see cref="Login"/> is untouched.
         ///
-        /// Failures are reported through <c>OnFailure("offline_login_failed", ex)</c>
-        /// and return <c>false</c>; unlike <see cref="Login"/> this never calls
-        /// <see cref="Environment.Exit"/>.
+        /// Failures are recorded in <see cref="LastFailure"/> (code: the file error such as
+        /// <c>expired</c> or <c>hwid_mismatch</c>, or <c>read_error</c>), reported through
+        /// <c>OnFailure("offline_login_failed", ex)</c> and return <c>false</c>; this never
+        /// calls <see cref="Environment.Exit"/>, also with <see cref="ExitOnFailure"/>.
         /// </summary>
         public bool LoginFromFile(string pathOrText)
         {
@@ -226,14 +227,15 @@ namespace AuthForge
             }
             catch (Exception ex)
             {
-                FailSoft("offline_login_failed", ex);
+                FailSoft("offline_login_failed", "read_error", ex);
                 return false;
             }
 
             var result = VerifyLicenseFile(text, AppId, PublicKeys, _hwid, WallNow());
             if (!result.Ok)
             {
-                FailSoft("offline_login_failed", new ArgumentException(result.Error ?? "unknown_error"));
+                var code = result.Error ?? "unknown_error";
+                FailSoft("offline_login_failed", code, new ArgumentException(code));
                 return false;
             }
 
@@ -608,11 +610,17 @@ namespace AuthForge
                 _licenseVariables = license.LicenseVariables;
                 _offlineLicense = license;
                 _authenticated = true;
+                _lastFailure = null;
             }
         }
 
-        private void FailSoft(string reason, Exception? ex)
+        /// <summary>
+        /// Offline failures: recorded in <see cref="LastFailure"/> and passed to
+        /// <see cref="OnFailure"/>; never an exit (also with <see cref="ExitOnFailure"/>, as in 2.0.1).
+        /// </summary>
+        private void FailSoft(string reason, string code, Exception? ex)
         {
+            RecordFailure(reason, code, ex);
             if (OnFailure is null)
             {
                 return;

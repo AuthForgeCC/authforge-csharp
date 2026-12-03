@@ -127,6 +127,7 @@ namespace AuthForge
         private double _sessionLifetime;
         private double _receivedWall;
         private double _receivedMono;
+        private AuthForgeFailure? _lastFailure;
         private readonly string _hwid;
 
         private const int MinSessionTtlSeconds = 3600;
@@ -167,6 +168,11 @@ namespace AuthForge
         public string HeartbeatMode => OnlineHeartbeat ? "SERVER" : "LOCAL";
         public int HeartbeatInterval { get; }
         public string ApiBaseUrl { get; }
+        /// <summary>
+        /// Called with <c>("login_failed" | "heartbeat_failed" | "offline_login_failed", exception)</c>
+        /// for every failure the client reports, after <see cref="LastFailure"/> is recorded.
+        /// Optional: without it the client never exits unless <see cref="ExitOnFailure"/> is set.
+        /// </summary>
         public Action<string, Exception?>? OnFailure { get; }
         public int RequestTimeout { get; }
         /// <summary>
@@ -195,6 +201,36 @@ namespace AuthForge
         /// <see cref="Login"/>.
         /// </summary>
         public bool AutoRenew { get; set; } = true;
+
+        /// <summary>
+        /// Exit the process with code 1 when a failure has no <see cref="OnFailure"/> to go
+        /// to (default <c>false</c>), as every release up to 2.0.1 did: a failed
+        /// <see cref="Login"/>, a background check that ends the session, or an
+        /// <see cref="OnFailure"/> that throws. With the default <c>false</c> the SDK never
+        /// exits: <see cref="Login"/> returns <c>false</c>, a session that ends makes
+        /// <see cref="IsAuthenticated"/> <c>false</c> (and, without <see cref="OnFailure"/>,
+        /// writes <c>AuthForge: session ended (&lt;code&gt;)</c> to stderr), and
+        /// <see cref="LastFailure"/> says why.
+        /// </summary>
+        public bool ExitOnFailure { get; set; }
+
+        /// <summary>
+        /// The last failure this client reported (<c>login_failed</c>, <c>heartbeat_failed</c>
+        /// or <c>offline_login_failed</c>), recorded before <see cref="OnFailure"/> runs and
+        /// whether or not it is set; <c>null</c> when there was none. A successful
+        /// <see cref="Login"/>, <see cref="LoginFromFile"/> or <see cref="ActivateOffline"/>
+        /// clears it; <see cref="Logout"/> does not.
+        /// </summary>
+        public AuthForgeFailure? LastFailure
+        {
+            get
+            {
+                lock (_lock)
+                {
+                    return _lastFailure;
+                }
+            }
+        }
 
         private readonly IReadOnlyList<Ed25519PublicKeyParameters> _verifyPublicKeys;
 
@@ -480,6 +516,10 @@ namespace AuthForge
             try
             {
                 ValidateAndStore(licenseKey);
+                lock (_lock)
+                {
+                    _lastFailure = null;
+                }
                 StartHeartbeatOnce();
                 return true;
             }
@@ -933,17 +973,20 @@ namespace AuthForge
         }
 
         /// <summary>
-        /// Reports a background failure to <see cref="OnFailure"/>; without it, a transient
-        /// failure is one stderr line and checking continues.
+        /// Reports a background failure (recorded in <see cref="LastFailure"/>, then
+        /// <see cref="OnFailure"/>). Without a callback a transient failure is one stderr line
+        /// and checking continues, and a definitive one, which has ended the session, is
+        /// <c>AuthForge: session ended (&lt;code&gt;)</c> (or exit 1 with <see cref="ExitOnFailure"/>).
         /// </summary>
         private void ReportBackgroundFailure(AuthForgeException failure)
         {
             if (failure.IsTransient && OnFailure is null)
             {
+                RecordFailure("heartbeat_failed", failure.Code, failure);
                 WarnFn($"AuthForge: background check failed ({failure.Code}); retrying next interval");
                 return;
             }
-            Fail("heartbeat_failed", failure);
+            Fail("heartbeat_failed", failure, sessionEnded: failure.IsFatal);
         }
 
         internal static AuthForgeException NormalizeHeartbeatError(Exception ex)
@@ -1438,10 +1481,10 @@ namespace AuthForge
         /// <summary>Delay used between request retries; replaceable in tests.</summary>
         internal Action<TimeSpan> SleepFn { get; set; } = Thread.Sleep;
 
-        /// <summary>Process exit used when there is no <see cref="OnFailure"/>; replaceable in tests.</summary>
+        /// <summary>Process exit used with <see cref="ExitOnFailure"/>; replaceable in tests.</summary>
         internal Action<int> ExitFn { get; set; } = Environment.Exit;
 
-        /// <summary>Writes the stderr warning for transient failures without <see cref="OnFailure"/>; replaceable in tests.</summary>
+        /// <summary>Writes the stderr lines for background failures without <see cref="OnFailure"/>; replaceable in tests.</summary>
         internal Action<string> WarnFn { get; set; } = message => Console.Error.WriteLine(message);
 
         private static Dictionary<string, JsonElement> ParseResponseObject(string rawResponse)
@@ -1996,22 +2039,56 @@ namespace AuthForge
             return text;
         }
 
-        private void Fail(string reason, Exception? ex = null)
+        /// <summary>
+        /// Reports a failure: records it in <see cref="LastFailure"/>, then calls
+        /// <see cref="OnFailure"/>. Exits only with <see cref="ExitOnFailure"/>, exactly where
+        /// 2.0.1 exited: no callback, or a callback that throws. Without it a throwing callback
+        /// is ignored, and with no callback a failure that ended the session writes one stderr
+        /// line (a failed <see cref="Login"/> writes nothing: it returns <c>false</c>).
+        /// </summary>
+        private void Fail(string reason, Exception? ex, bool sessionEnded = false)
         {
-            if (OnFailure is not null)
+            var code = FailureCode(ex);
+            RecordFailure(reason, code, ex);
+            var onFailure = OnFailure;
+            if (onFailure is not null)
             {
                 try
                 {
-                    OnFailure(reason, ex);
-                    return;
+                    onFailure(reason, ex);
                 }
                 catch
                 {
-                    // Match Python behavior: callback failure falls through to exit.
+                    if (ExitOnFailure)
+                    {
+                        ExitFn(1);
+                    }
                 }
+                return;
             }
 
-            ExitFn(1);
+            if (ExitOnFailure)
+            {
+                ExitFn(1);
+                return;
+            }
+            if (sessionEnded)
+            {
+                WarnFn($"AuthForge: session ended ({code})");
+            }
+        }
+
+        private void RecordFailure(string reason, string code, Exception? ex)
+        {
+            lock (_lock)
+            {
+                _lastFailure = new AuthForgeFailure(reason, code, ex);
+            }
+        }
+
+        private static string FailureCode(Exception? ex)
+        {
+            return ex is null ? "unknown_error" : NormalizeHeartbeatError(ex).Code;
         }
 
         private string ExtractServerError(Dictionary<string, JsonElement> responseObj)

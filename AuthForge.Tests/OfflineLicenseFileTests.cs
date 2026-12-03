@@ -279,6 +279,8 @@ public class OfflineLicenseFileTests
             Assert.Single(failures);
             Assert.Equal("offline_login_failed", failures[0].Item1);
             Assert.Equal(expected, failures[0].Item2);
+            Assert.Equal("offline_login_failed", client.LastFailure!.Reason);
+            Assert.Equal(expected, client.LastFailure!.Code);
         }
     }
 
@@ -306,6 +308,11 @@ public class OfflineLicenseFileTests
             Assert.False(client.LoginFromFile(Path.Combine(dir.FullName, "missing.authforge")));
             Assert.Single(failures);
             Assert.Equal("offline_login_failed", failures[0].reason);
+            Assert.Equal("read_error", client.LastFailure!.Code);
+
+            // A successful login from a file clears the last failure.
+            Assert.True(client.LoginFromFile(path));
+            Assert.Null(client.LastFailure);
         }
         finally
         {

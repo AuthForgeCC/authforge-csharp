@@ -1,5 +1,12 @@
 # Changelog
 
+## 3.0.1
+
+### Package
+
+- The package description, tags and README tagline describe the SDK as software licensing with license keys, HWID locking and Ed25519-verified responses, instead of license key authentication.
+- No code changes: the SDK behaves exactly as 3.0.0 and only reports version 3.0.1 (`authforge-csharp/3.0.1` in the `X-AuthForge-SDK` header).
+
 ## 3.0.0
 
 ### Behaviour changes

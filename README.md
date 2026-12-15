@@ -1,6 +1,6 @@
 # AuthForge C# SDK
 
-Official C# SDK for [AuthForge](https://authforge.cc): credit-based license key authentication with Ed25519-verified responses.
+Official C# SDK for [AuthForge](https://authforge.cc): software licensing with license keys, HWID locking and Ed25519-verified responses.
 
 Dependencies: `BouncyCastle.Cryptography` for Ed25519 verification. Targets `netstandard2.0` (.NET Framework 4.6.2 and later, Unity) and `net6.0` (.NET 6 and later); see [Requirements](#requirements).
 

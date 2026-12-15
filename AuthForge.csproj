@@ -31,6 +31,7 @@
 
   <ItemGroup>
     <None Include="README.md" Pack="true" PackagePath="\" />
+    <None Include="AGENTS.md" Pack="true" PackagePath="\" />
   </ItemGroup>
 
   <ItemGroup>

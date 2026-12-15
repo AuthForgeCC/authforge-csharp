@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Package
+
+- The NuGet package includes `AGENTS.md`, the reference for AI coding agents, at its root next to the README.
+
 ## 3.0.1
 
 ### Package

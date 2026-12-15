@@ -223,6 +223,39 @@ public class HwidTests
         Assert.NotEqual(a, other);
     }
 
+    /// <summary>
+    /// Reinstall safety (P1-23): a reinstalled app constructs a fresh client, possibly
+    /// started from another working directory. It must send the same HWID, or the
+    /// reinstall takes a second seat. The working directory is changed for the third
+    /// client only and restored; every test in this collection runs one at a time, and
+    /// the other test classes read their files through AppContext.BaseDirectory.
+    /// </summary>
+    [Fact]
+    public void Reinstall_TwoFreshClientsAndAnotherWorkingDirectory_GiveTheSameHwid()
+    {
+        const string appId = "reinstall-app";
+        var (first, _) = ConstructLive(appId);
+        var (second, _) = ConstructLive(appId);
+        Assert.Equal(first.GetHwid(), second.GetHwid());
+        Assert.Equal(first.HwidSource, second.HwidSource);
+
+        var original = Directory.GetCurrentDirectory();
+        var elsewhere = Path.Combine(Path.GetTempPath(), "authforge-reinstall-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(elsewhere);
+        try
+        {
+            Directory.SetCurrentDirectory(elsewhere);
+            var (third, _) = ConstructLive(appId);
+            Assert.Equal(first.GetHwid(), third.GetHwid());
+            Assert.Equal(first.HwidSource, third.HwidSource);
+        }
+        finally
+        {
+            Directory.SetCurrentDirectory(original);
+            Directory.Delete(elsewhere, recursive: true);
+        }
+    }
+
     [Fact]
     public void LiveMacOs_HwidMatchesIoregPlatformUuid()
     {

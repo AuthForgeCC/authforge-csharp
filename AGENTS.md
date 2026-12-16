@@ -131,6 +131,7 @@ new AuthForgeClient(appId, appSecret, publicKey, onlineHeartbeat: true);
 | `GetSessionData()` | `Dictionary<string, object?>?` | Decoded payload map |
 | `GetAppVariables()` | `Dictionary<string, object?>?` | App-scoped variables from `Login()`; kept across online check-ins |
 | `GetLicenseVariables()` | `Dictionary<string, object?>?` | License-scoped variables from `Login()`; kept across online check-ins |
+| `GetUpdatesUntil()` | `string?` | End of the license's update window (ISO 8601) from the latest signed payload (login, renewal, check-in) or the offline file; `null` when the license has none. The SDK decides nothing from it |
 
 ## Error codes the server can return
 
@@ -242,6 +243,23 @@ if (!(File.Exists(licensePath) && client.LoginFromFile(licensePath)))
 - Each license can produce files for at most `maxHwidSlots` distinct machines, ever; HWID resets do not free them.
 - A refund or chargeback revokes the license online but cannot reach files already issued: the buyer keeps a lifetime file.
 - With `onFailure` set, `LoginFromFile()` reports a failed file as `onFailure("offline_login_failed", ex)`; do not exit the app for that reason when falling back to `ActivateOffline()`.
+
+### Update window (paid upgrades, a year of updates; only when asked)
+
+A license can carry `updatesUntil`, the date up to which the customer gets new versions. It is signed and reported; the SDK never refuses a license because of it. Gate on it only when the user asks for paid upgrades or an update window, and compare it with a build date the build writes into the app, never with the current time:
+
+```csharp
+// buildDate: a DateTimeOffset your build writes into the app
+var updatesUntil = client.GetUpdatesUntil(); // after Login(), LoginFromFile() or ActivateOffline()
+if (updatesUntil != null
+    && DateTimeOffset.TryParse(updatesUntil, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var windowEnd)
+    && buildDate > windowEnd)
+{
+    // this build is outside the customer's update window
+}
+```
+
+`null` means the license has no window (do not treat it as ended). `ValidateLicense()` returns the same value as `UpdatesUntil` on a successful result.
 
 ### Custom error handling
 

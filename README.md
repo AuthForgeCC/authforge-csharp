@@ -27,6 +27,7 @@ Everything in this list ships in `AuthForgeClient.cs` today:
 - **Grace period by default, online check-ins on demand** (see [Grace period and online check-ins](#grace-period-and-online-check-ins)).
 - **Offline license files (`.authforge`)**: `LoginFromFile()` / `VerifyLicenseFile()` verify a cloud-minted, Ed25519-signed file with zero network access for air-gapped machines.
 - **Self-serve offline activation**: `ActivateOffline()` turns a license key into a lifetime, HWID-bound `.authforge` file with one online call, so a one-time-purchase app runs offline from then on.
+- **Update windows**: `GetUpdatesUntil()` reports the signed end of the license's update window, for apps that charge for major upgrades or sell a year of updates (see [Update windows](#update-windows)).
 - **Self-ban** (`SelfBan(...)`) for anti-tamper response, both pre-session and post-session.
 - **Grace period duration** (`ttlSeconds`) with server-side clamping to `[3600, 604800]` (1h to 7d).
 - **App variables / license variables** for feature flags and tiered licensing.
@@ -295,6 +296,32 @@ Billing and limits:
 - A license can produce files for at most `maxHwidSlots` distinct machines, ever. HWID resets do not give machine slots back; the vendor can release a machine or raise the seat count.
 - **A refund or chargeback revokes the license online but cannot reach files already issued.** For a lifetime file, the buyer keeps the app.
 
+## Update windows
+
+A license can carry `updatesUntil`: the date up to which the customer is entitled to new versions. You set it when you create the license, or a commerce mapping sets it from the purchase and moves it forward on each renewal. The SDK reports the date and decides nothing from it. A license whose window has ended logs in like any other, so what an out-of-window build does is your app's choice: compare the date with the build's own date.
+
+```csharp
+// Written into the app by your build.
+var buildDate = DateTimeOffset.Parse("2027-02-10T00:00:00Z", CultureInfo.InvariantCulture);
+
+if (client.Login(licenseKey))
+{
+    var updatesUntil = client.GetUpdatesUntil(); // ISO 8601 string, or null: the license has no window
+    if (updatesUntil != null
+        && DateTimeOffset.TryParse(updatesUntil, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var windowEnd)
+        && buildDate > windowEnd)
+    {
+        // This build is newer than the customer's update window:
+        // point them at the renewal, or at the last version they are entitled to.
+    }
+}
+```
+
+- `GetUpdatesUntil()` reads the latest signed payload: the login, a renewal, and every check-in. With `onlineHeartbeat: true` a renewed subscription reaches a running app at its next check-in.
+- `ValidateLicense()` returns it as `UpdatesUntil` on a successful result; it is `null` when the license has no window.
+- In an offline file it is the value at the time the file was made (`GetOfflineLicense()!.UpdatesUntil`, also `GetUpdatesUntil()`). A later renewal reaches that machine only with a new file.
+- `null` means the license has no window, not that it has ended. The usual reading is "no limit".
+
 ## Billing
 
 - **One `Login()` or `ValidateLicense()` call = 1 credit** (one `/auth/validate` debit each).
@@ -323,6 +350,7 @@ A desktop app running 6h/day with online check-ins at a 15-minute interval burns
 | `GetSessionData()` | `Dictionary<string, object?>?` | Full decoded payload map of the latest signed response (after an online check-in, the check-in payload) |
 | `GetAppVariables()` | `Dictionary<string, object?>?` | App-scoped variables map from `Login()`; kept across online check-ins |
 | `GetLicenseVariables()` | `Dictionary<string, object?>?` | License-scoped variables map from `Login()`; kept across online check-ins |
+| `GetUpdatesUntil()` | `string?` | End of the license's update window (ISO 8601) from the latest signed payload or the offline file; `null` when the license has none. Informational: see [Update windows](#update-windows) |
 
 ## Failure Handling
 

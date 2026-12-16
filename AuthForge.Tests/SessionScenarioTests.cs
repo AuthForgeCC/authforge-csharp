@@ -45,6 +45,7 @@ public class SessionScenarioTests
                 "default_mode_refresh_lost_response_and_renewal",
                 "online_check_ins_and_renewal",
                 "auto_renew_off_and_the_clocks",
+                "update_window",
                 "login_responses",
             },
             ScenarioNames().Select(n => (string)n[0]));
@@ -212,6 +213,15 @@ public class SessionScenarioTests
                 if (expect.TryGetProperty("licenseVariables", out var licenseVariables))
                 {
                     AssertVariables($"{where}: licenseVariables", licenseVariables, client.GetLicenseVariables());
+                }
+                if (expect.TryGetProperty("updatesUntil", out var updatesUntil))
+                {
+                    // null: the SDK reports no update window.
+                    var wanted = updatesUntil.ValueKind == JsonValueKind.Null ? null : updatesUntil.GetString();
+                    Assert.True(wanted == client.GetUpdatesUntil(), $"{where}: expected updatesUntil {wanted ?? "none"}, got {client.GetUpdatesUntil() ?? "none"}");
+                    var sessionData = client.GetSessionData();
+                    var inSession = sessionData is not null && sessionData.TryGetValue("updatesUntil", out var raw) ? raw?.ToString() : null;
+                    Assert.True(wanted == inSession, $"{where}: expected updatesUntil {wanted ?? "none"} in the session data, got {inSession ?? "none"}");
                 }
                 if (expect.TryGetProperty("failures", out var expectedFailures))
                 {
@@ -431,6 +441,10 @@ public class SessionScenarioTests
                     ["maxHwidSlots"] = 1,
                     ["hwidCount"] = 1,
                 };
+                if (entry.TryGetProperty("updatesUntil", out var updatesUntil))
+                {
+                    payload["updatesUntil"] = updatesUntil;
+                }
                 if (entry.TryGetProperty("appVariables", out var appVariables))
                 {
                     payload["appVariables"] = appVariables;

@@ -617,6 +617,7 @@ namespace AuthForge
                     SessionExpiresAt = parsed.SessionExpiresAt,
                     LicenseExpirationPresent = parsed.LicenseExpirationPresent,
                     LicenseExpiresAt = parsed.LicenseExpiresAt,
+                    UpdatesUntil = parsed.UpdatesUntil,
                     MaxHwidSlots = parsed.MaxHwidSlots,
                     HwidCount = parsed.HwidCount,
                     LicenseLabel = parsed.LicenseLabel,
@@ -1195,6 +1196,7 @@ namespace AuthForge
             public string? SessionExpiresAt { get; set; }
             public bool LicenseExpirationPresent { get; set; }
             public string? LicenseExpiresAt { get; set; }
+            public string? UpdatesUntil { get; set; }
             public int? MaxHwidSlots { get; set; }
             public int? HwidCount { get; set; }
             public string? LicenseLabel { get; set; }
@@ -1329,11 +1331,30 @@ namespace AuthForge
                 SessionExpiresAt = sessionExpiresAt,
                 LicenseExpirationPresent = licenseExpirationPresent,
                 LicenseExpiresAt = licenseExpiresAt,
+                UpdatesUntil = payloadJson.TryGetValue("updatesUntil", out var updatesUntilElement)
+                    ? UpdatesUntilFrom(updatesUntilElement)
+                    : null,
                 MaxHwidSlots = maxHwidSlots,
                 HwidCount = hwidCount,
                 LicenseLabel = licenseLabel,
                 PayloadJson = payloadJson,
             };
+        }
+
+        /// <summary>
+        /// The <c>updatesUntil</c> of a signed payload (a login, renewal or check-in answer, or an
+        /// offline license file): the end of the license's update window as the server signed it,
+        /// an ISO 8601 string. <c>null</c> when the license has no window, which is also what a
+        /// value that is not a non-empty string counts as. The SDK reports it and decides nothing
+        /// from it: a license whose window has ended logs in like any other.
+        /// </summary>
+        private static string? UpdatesUntilFrom(object? value)
+        {
+            if (value is JsonElement element)
+            {
+                value = element.ValueKind == JsonValueKind.String ? element.GetString() : null;
+            }
+            return value is string text && text.Length > 0 ? text : null;
         }
 
         private static readonly Regex IsoDatePrefixRegex = new Regex(@"^\d{4}-\d{2}-\d{2}", RegexOptions.CultureInvariant);
@@ -2370,6 +2391,24 @@ namespace AuthForge
             }
         }
 
+        /// <summary>
+        /// The end of the license's update window (ISO 8601), or <c>null</c> when the license has
+        /// none or the client holds no session. It comes from the latest signed payload: a login,
+        /// a renewal, a check-in (so it follows a renewal of the customer's subscription while the
+        /// app runs with online check-ins), or the offline file, where it is the value at the time
+        /// the file was made. The SDK decides nothing from it: a license whose window has ended
+        /// logs in like any other. Compare it with the date of your build.
+        /// </summary>
+        public string? GetUpdatesUntil()
+        {
+            lock (_lock)
+            {
+                return _sessionData is not null && _sessionData.TryGetValue("updatesUntil", out var value)
+                    ? UpdatesUntilFrom(value)
+                    : null;
+            }
+        }
+
         public Dictionary<string, object?>? GetAppVariables()
         {
             lock (_lock)
@@ -2475,6 +2514,12 @@ namespace AuthForge
         public bool LicenseExpirationPresent { get; set; }
         /// <summary>License expiry when <see cref="LicenseExpirationPresent"/>; null for lifetime keys.</summary>
         public string? LicenseExpiresAt { get; set; }
+        /// <summary>
+        /// ISO 8601 end of the license's update window; <c>null</c> when the license has none.
+        /// Compare it with your build's date to decide whether this customer is entitled to the
+        /// version. The SDK decides nothing from it.
+        /// </summary>
+        public string? UpdatesUntil { get; set; }
         public int? MaxHwidSlots { get; set; }
         public int? HwidCount { get; set; }
         /// <summary>Optional dashboard label from the signed payload.</summary>

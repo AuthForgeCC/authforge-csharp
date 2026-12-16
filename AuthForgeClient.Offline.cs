@@ -498,6 +498,9 @@ namespace AuthForge
                     LicenseExpiresAt = root.TryGetProperty("licenseExpiresAt", out licenseExpElement) && licenseExpElement.ValueKind == JsonValueKind.String
                         ? licenseExpElement.GetString()
                         : null,
+                    UpdatesUntil = root.TryGetProperty("updatesUntil", out var updatesUntilElement)
+                        ? UpdatesUntilFrom(updatesUntilElement)
+                        : null,
                     LicenseVariables = root.TryGetProperty("licenseVariables", out var lv) ? ConvertJsonElementObject(lv) : null,
                     AppVariables = root.TryGetProperty("appVariables", out var av) ? ConvertJsonElementObject(av) : null,
                     Payload = ConvertJsonElementObject(root) ?? new Dictionary<string, object?>(StringComparer.Ordinal),
@@ -671,6 +674,8 @@ namespace AuthForge
         /// <summary>True when the payload carried <c>licenseExpiresAt</c> (lifetime licenses use JSON null).</summary>
         public bool LicenseExpirationPresent { get; set; }
         public string? LicenseExpiresAt { get; set; }
+        /// <summary>ISO 8601 end of the license's update window when the file was made; <c>null</c> when it had none.</summary>
+        public string? UpdatesUntil { get; set; }
         public Dictionary<string, object?>? LicenseVariables { get; set; }
         public Dictionary<string, object?>? AppVariables { get; set; }
         /// <summary>Full decoded payload (unknown fields preserved).</summary>

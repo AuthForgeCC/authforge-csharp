@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Added
+
+- `GetUpdatesUntil()`: the end of the license's update window (`updatesUntil`, ISO 8601) from the latest signed payload (login, renewal, check-in) or the offline file, or `null` when the license has none. `ValidateLicense()` returns it as `UpdatesUntil` on a successful result, and `VerifyLicenseFile()` and `GetOfflineLicense()` report it as `OfflineLicense.UpdatesUntil` for an offline file. The SDK decides nothing from the date: a license whose window has ended logs in like any other. Needs no change in an app that does not use it.
+- The shared vectors cover it: four cases in `offline_license_vectors.json` and the `update_window` scenario in `session_scenario_vectors.json`.
+
 ### Package
 
 - The NuGet package includes `AGENTS.md`, the reference for AI coding agents, at its root next to the README.

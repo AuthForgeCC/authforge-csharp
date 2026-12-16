@@ -55,6 +55,25 @@ public class OfflineLicenseFileTests
     private static OfflineCase Case(OfflineVectors vectors, string name) =>
         vectors.Cases.Find(c => c.Name == name) ?? throw new InvalidOperationException($"case {name} missing");
 
+    /// <summary>
+    /// The <c>expectUpdatesUntil</c> of every case that has the key: the update-window end the
+    /// verified license must report, with <c>null</c> for "it reports none". Read from the raw
+    /// JSON, because a typed property cannot tell a missing key from a null one.
+    /// </summary>
+    private static Dictionary<string, string?> ExpectedUpdatesUntil()
+    {
+        var expected = new Dictionary<string, string?>(StringComparer.Ordinal);
+        using var doc = JsonDocument.Parse(System.IO.File.ReadAllText("offline_license_vectors.json"));
+        foreach (var c in doc.RootElement.GetProperty("cases").EnumerateArray())
+        {
+            if (c.TryGetProperty("expectUpdatesUntil", out var value))
+            {
+                expected[c.GetProperty("name").GetString()!] = value.ValueKind == JsonValueKind.Null ? null : value.GetString();
+            }
+        }
+        return expected;
+    }
+
     private static DateTimeOffset ParseNow(string value) =>
         DateTimeOffset.Parse(value, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal);
 
@@ -80,6 +99,56 @@ public class OfflineLicenseFileTests
             Assert.Equal(c.PayloadBase64, result.License!.PayloadBase64);
             Assert.Equal(c.SignatureBase64, result.License!.SignatureBase64);
         }
+        if (ExpectedUpdatesUntil().TryGetValue(name, out var updatesUntil))
+        {
+            Assert.True(result.Ok);
+            // null: the license reports no update window.
+            Assert.Equal(updatesUntil, result.License!.UpdatesUntil);
+        }
+    }
+
+    [Fact]
+    public void Update_Window_Cases_Are_In_The_Vectors()
+    {
+        // So the check in Every_Vector_Case_Matches_Expected ran for them.
+        var expected = ExpectedUpdatesUntil();
+        Assert.Equal(5, expected.Count);
+        Assert.Equal("2027-03-01T00:00:00.000Z", expected["good_updates_until"]);
+        Assert.Equal("2020-01-01T00:00:00.000Z", expected["good_updates_until_ended"]);
+        Assert.Null(expected["good_updates_until_not_a_string"]);
+        Assert.Null(expected["good_updates_until_empty"]);
+        Assert.Null(expected["good_bound"]);
+    }
+
+    [Theory]
+    [InlineData("good_updates_until")]
+    [InlineData("good_updates_until_ended")]
+    [InlineData("good_updates_until_not_a_string")]
+    [InlineData("good_updates_until_empty")]
+    [InlineData("good_bound")]
+    public void Offline_Session_Reports_The_Files_Update_Window_Also_One_That_Has_Ended(string name)
+    {
+        var vectors = LoadVectors();
+        var c = Case(vectors, name);
+        var expected = ExpectedUpdatesUntil()[name];
+        var (client, failures) = MakeClient(c);
+        // The vector's clock, so the test does not stop working when the file expires.
+        var now = ParseNow(c.Now);
+        client.WallClock = () => now.ToUnixTimeMilliseconds() / 1000.0;
+        Assert.Null(client.GetUpdatesUntil());
+
+        Assert.True(client.VerifyLicenseFile(c.File, now).Ok);
+        // Verifying a file starts no session.
+        Assert.Null(client.GetUpdatesUntil());
+
+        Assert.True(client.LoginFromFile(c.File));
+        Assert.Empty(failures);
+        Assert.True(client.IsAuthenticated());
+        Assert.Equal(expected, client.GetUpdatesUntil());
+        Assert.Equal(expected, client.GetOfflineLicense()!.UpdatesUntil);
+
+        client.Logout();
+        Assert.Null(client.GetUpdatesUntil());
     }
 
     [Fact]

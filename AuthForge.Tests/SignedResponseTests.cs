@@ -41,6 +41,67 @@ public class SignedResponseTests
     }
 
     [Fact]
+    public void ValidateLicense_And_Login_Report_UpdatesUntil_When_The_Signed_Payload_Has_One_And_Only_Then()
+    {
+        object? validateWindow = null;
+        var sendValidateWindow = false;
+        object? checkInWindow = null;
+        var sendCheckInWindow = false;
+        using var api = new FakeApi(request => request.Path == "/auth/heartbeat"
+            ? Signed(HeartbeatPayload(request, p => { if (sendCheckInWindow) p["updatesUntil"] = checkInWindow; }))
+            : Signed(ValidatePayload(request, p => { if (sendValidateWindow) p["updatesUntil"] = validateWindow; })));
+        using var harness = new Harness(api.BaseUrl);
+        var client = harness.Client;
+
+        // No window on the license.
+        var plain = client.ValidateLicense(LicenseKey);
+        Assert.True(plain.Valid);
+        Assert.Null(plain.UpdatesUntil);
+
+        sendValidateWindow = true;
+        validateWindow = "2027-03-01T00:00:00.000Z";
+        var withWindow = client.ValidateLicense(LicenseKey);
+        Assert.True(withWindow.Valid);
+        Assert.Equal("2027-03-01T00:00:00.000Z", withWindow.UpdatesUntil);
+        // ValidateLicense starts no session, so the client itself reports nothing.
+        Assert.Null(client.GetUpdatesUntil());
+
+        // A window that ended long ago: the license validates and logs in as any other.
+        validateWindow = "2020-01-01T00:00:00.000Z";
+        var ended = client.ValidateLicense(LicenseKey);
+        Assert.True(ended.Valid);
+        Assert.Equal("2020-01-01T00:00:00.000Z", ended.UpdatesUntil);
+        Assert.True(client.Login(LicenseKey));
+        Assert.True(client.IsAuthenticated());
+        Assert.Equal("2020-01-01T00:00:00.000Z", client.GetUpdatesUntil());
+
+        // A check-in is the latest signed payload: its date replaces the login's.
+        sendCheckInWindow = true;
+        checkInWindow = "2028-03-01T00:00:00.000Z";
+        Assert.True(client.HeartbeatTick());
+        Assert.Equal("2028-03-01T00:00:00.000Z", client.GetUpdatesUntil());
+        sendCheckInWindow = false;
+        Assert.True(client.HeartbeatTick());
+        Assert.Null(client.GetUpdatesUntil());
+        Assert.True(client.IsAuthenticated());
+
+        // Anything but a non-empty string is no window.
+        foreach (var bad in new object?[] { "", null, 1803340800, new Dictionary<string, object?> { ["date"] = "2027-03-01" } })
+        {
+            validateWindow = bad;
+            var result = client.ValidateLicense(LicenseKey);
+            Assert.True(result.Valid);
+            Assert.Null(result.UpdatesUntil);
+            Assert.True(client.Login(LicenseKey));
+            Assert.Null(client.GetUpdatesUntil());
+        }
+        Assert.Empty(harness.Failures);
+
+        client.Logout();
+        Assert.Null(client.GetUpdatesUntil());
+    }
+
+    [Fact]
     public void Login_WithoutVariables_ClearsTheOnesFromAnEarlierLogin()
     {
         var sendVariables = true;

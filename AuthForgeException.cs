@@ -8,6 +8,9 @@ namespace AuthForge
     /// (<c>network_error</c>, <c>timeout</c>, <c>http_error_502</c>,
     /// <c>unexpected_response</c>, ...). For server errors <see cref="Exception.Message"/>
     /// equals <see cref="Code"/>; network failures keep the <c>url_error: ...</c> message.
+    /// A <c>rate_limited</c> failure keeps that <see cref="Code"/>, and its message adds what
+    /// the server said about the limit: <c>rate_limited: this license was checked more than
+    /// 20 times in the last minute; retry in 37 seconds</c>.
     /// </summary>
     public sealed class AuthForgeException : Exception
     {

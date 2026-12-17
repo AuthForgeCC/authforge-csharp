@@ -628,7 +628,10 @@ namespace AuthForge
                 return new ValidateLicenseResult
                 {
                     Valid = false,
-                    ErrorCode = ex.Message,
+                    // An explained rate limit keeps the bare code here; the explanation is in Error.Message.
+                    ErrorCode = ex.Message.StartsWith(RateLimitExplanationPrefix, StringComparison.Ordinal)
+                        ? RateLimitedCode
+                        : ex.Message,
                     Error = ex,
                 };
             }
@@ -688,7 +691,7 @@ namespace AuthForge
                 responseObj.TryGetValue("status", out var statusElement);
                 if (!IsSuccessStatus(statusElement))
                 {
-                    throw new ArgumentException(ExtractServerError(responseObj));
+                    throw new ArgumentException(ServerErrorMessage(responseObj));
                 }
                 return ConvertToObjectMap(responseObj);
             }
@@ -718,7 +721,7 @@ namespace AuthForge
             preSessionResponse.TryGetValue("status", out var preSessionStatus);
             if (!IsSuccessStatus(preSessionStatus))
             {
-                throw new ArgumentException(ExtractServerError(preSessionResponse));
+                throw new ArgumentException(ServerErrorMessage(preSessionResponse));
             }
             return ConvertToObjectMap(preSessionResponse);
         }
@@ -1131,7 +1134,7 @@ namespace AuthForge
                 && (errorElement.GetString() ?? string.Empty).Trim().Length > 0;
             if (wellFormed)
             {
-                return new AuthForgeException(ExtractServerError(responseObj));
+                return new AuthForgeException(ExtractServerError(responseObj), ServerErrorMessage(responseObj));
             }
             return new AuthForgeException(
                 "unexpected_response",
@@ -1223,7 +1226,7 @@ namespace AuthForge
             responseObj.TryGetValue("status", out var statusElement);
             if (!IsSuccessStatus(statusElement))
             {
-                throw new ArgumentException(ExtractServerError(responseObj));
+                throw new ArgumentException(ServerErrorMessage(responseObj));
             }
 
             var rawPayloadB64 = RequireStr(responseObj, "payload");
@@ -2303,6 +2306,77 @@ namespace AuthForge
             }
 
             return "unknown_error";
+        }
+
+        private const string RateLimitedCode = "rate_limited";
+        private const string RateLimitExplanationPrefix = RateLimitedCode + ": ";
+
+        /// <summary>
+        /// The message of a failed response: its error code, and for <c>rate_limited</c> the
+        /// explanation from <see cref="RateLimitMessage"/>.
+        /// </summary>
+        private string ServerErrorMessage(Dictionary<string, JsonElement> responseObj)
+        {
+            var code = ExtractServerError(responseObj);
+            return code == RateLimitedCode ? RateLimitMessage(responseObj) : code;
+        }
+
+        /// <summary>
+        /// The message of a <c>rate_limited</c> failure. A current server says which limit was
+        /// hit (<c>limit</c>, <c>limitPerMinute</c>) and how many seconds its one-minute window
+        /// still lasts (<c>retryAfter</c>). That answer is not signed, so it only becomes text:
+        /// the SDK takes no decision from it and never waits on <c>retryAfter</c>. None of its
+        /// text is copied either: <c>limit</c> selects one of the sentences below, and the two
+        /// numbers count only as whole JSON numbers in range. Without usable fields (an older
+        /// server) the message is the bare code, as before.
+        /// </summary>
+        internal static string RateLimitMessage(Dictionary<string, JsonElement> responseObj)
+        {
+            string? limitPart = null;
+            if (responseObj.TryGetValue("limit", out var limit)
+                && limit.ValueKind == JsonValueKind.String
+                && TryGetWholeNumber(responseObj, "limitPerMinute", 1, 100000, out var perMinute))
+            {
+                var n = perMinute.ToString(CultureInfo.InvariantCulture);
+                limitPart = limit.GetString() switch
+                {
+                    "license" => $"this license was checked more than {n} times in the last minute",
+                    "seat" or "device" => $"this device checked this license more than {n} times in the last minute",
+                    "shared_license" => $"this license was checked more than {n} times in the last minute across all its devices",
+                    "ip" => $"this IP address sent more than {n} requests in the last minute",
+                    _ => null,
+                };
+            }
+
+            string? retryPart = null;
+            if (TryGetWholeNumber(responseObj, "retryAfter", 1, 60, out var seconds))
+            {
+                retryPart = seconds == 1
+                    ? "retry in 1 second"
+                    : $"retry in {seconds.ToString(CultureInfo.InvariantCulture)} seconds";
+            }
+
+            if (limitPart is null && retryPart is null)
+            {
+                return RateLimitedCode;
+            }
+            return RateLimitExplanationPrefix + (limitPart is not null && retryPart is not null
+                ? limitPart + "; " + retryPart
+                : limitPart ?? retryPart);
+        }
+
+        /// <summary>
+        /// Reads a JSON number written as a whole number from <paramref name="min"/> to
+        /// <paramref name="max"/>. A string, a fraction, <c>true</c> or <c>null</c> does not count.
+        /// </summary>
+        private static bool TryGetWholeNumber(Dictionary<string, JsonElement> obj, string name, int min, int max, out int value)
+        {
+            value = 0;
+            return obj.TryGetValue(name, out var element)
+                && element.ValueKind == JsonValueKind.Number
+                && element.TryGetInt32(out value)
+                && value >= min
+                && value <= max;
         }
 
         /// <summary>

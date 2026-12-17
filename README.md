@@ -370,11 +370,13 @@ Request retries are automatic inside the internal HTTP layer:
 - no HTTP response (connection refused, reset or closed before the response, timeout): retry once after 2s. Any other HTTP response, a 5xx included, is final.
 - every attempt, each retry included, carries a fresh nonce, and the response is checked against the nonce of the attempt that produced it
 
+A `rate_limited` failure says which limit was hit when the server explains its answer. The exception's message is then, for example, `rate_limited: this license was checked more than 20 times in the last minute; retry in 37 seconds`; the limit can also be this device's, the license's across all its devices, or this IP address's. The code is still exactly `rate_limited` in `LastFailure.Code`, `ValidateLicenseResult.ErrorCode` and `AuthForgeException.Code`, and the failure is still transient. Only the message is longer, so compare the code and show the message: for the `ArgumentException` that `Login()` reports and `SelfBan()` throws, the code is the part of the message before the first `:` (after a failed `Login()`, `LastFailure.Code` has it). The text comes from the server's unsigned answer and is for display only: the SDK builds it from its own sentences and two checked numbers, decides nothing from it and does not wait on it, and the retries stay 2s, then 5s. An older server gives the bare `rate_limited`.
+
 ### Background check failures
 
 Background check failures reach `onFailure("heartbeat_failed", ex)`, where `ex` is an `AuthForgeException`:
 
-- `ex.Code`: the server's error code from the response body, whatever the HTTP status, or an SDK code: `network_error`, `timeout`, `http_error_<status>` (non-JSON error body), `invalid_json_response`, `unexpected_response`, `signature_mismatch`, `nonce_mismatch`, .... For server codes `ex.Message` equals the code; network failures keep the `url_error: ...` message.
+- `ex.Code`: the server's error code from the response body, whatever the HTTP status, or an SDK code: `network_error`, `timeout`, `http_error_<status>` (non-JSON error body), `invalid_json_response`, `unexpected_response`, `signature_mismatch`, `nonce_mismatch`, .... For server codes `ex.Message` equals the code, except that a `rate_limited` message can add the explanation described above; network failures keep the `url_error: ...` message.
 - `ex.IsTransient` / `ex.IsFatal`: the classification. `AuthForgeClient.IsTransientError(code)` is the same check, and `AuthForgeClient.DefinitiveErrorCodes` lists the fatal codes.
 
 | Kind | Codes | What the SDK does |

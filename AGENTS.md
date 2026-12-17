@@ -143,10 +143,11 @@ Notes:
 - `app_burn_cap_reached` means the app's configured credit burn cap is hit; `revoke_requires_session` means a pre-session self-ban tried to revoke a license (only session-authenticated self-ban can revoke).
 - `session_expired` from the background thread means the session's lifetime is over and (with `AutoRenew`) a renewal could not be made; call `Login` again to re-activate.
 - Retries: only `rate_limited` (or HTTP 429 with no error code) is retried, after 2s then 5s. `no_credits`, `app_burn_cap_reached` and `demo_quota_exceeded` (also HTTP 429) fail immediately. A request that got no HTTP response (refused, reset, closed, timeout) is retried once after 2s; any other HTTP response is final. Every attempt carries a fresh nonce.
+- `rate_limited` messages: when the server explains the limit, the exception's message is, for example, `rate_limited: this license was checked more than 20 times in the last minute; retry in 37 seconds` (an older server: the bare `rate_limited`). The code stays exactly `rate_limited` in `AuthForgeException.Code`, `LastFailure.Code` and `ValidateLicenseResult.ErrorCode`: branch on the code, never on `ex.Message`, and show the message. For the `ArgumentException` from `Login()` / `SelfBan()` the code is the part of the message before the first `:`. The text comes from the server's unsigned answer and is for display only: the SDK does not wait on it (the retries stay 2s then 5s), and an app should not either.
 
 ## Failure Handling
 
-Background check failures call `onFailure("heartbeat_failed", ex)` with `ex` an `AuthForgeException` (`Code`, `IsTransient`, `IsFatal`). For server codes `ex.Message == ex.Code`; network failures keep the `url_error: ...` message. `AuthForgeClient.IsTransientError(code)` and `AuthForgeClient.DefinitiveErrorCodes` expose the same classification.
+Background check failures call `onFailure("heartbeat_failed", ex)` with `ex` an `AuthForgeException` (`Code`, `IsTransient`, `IsFatal`). For server codes `ex.Message == ex.Code`, except that a `rate_limited` message can add the server's explanation (`rate_limited: ...`); network failures keep the `url_error: ...` message. `AuthForgeClient.IsTransientError(code)` and `AuthForgeClient.DefinitiveErrorCodes` expose the same classification.
 
 | Kind | Codes | SDK behavior |
 |---|---|---|

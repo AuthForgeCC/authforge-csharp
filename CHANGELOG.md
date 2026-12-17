@@ -11,6 +11,10 @@
 
 - The NuGet package includes `AGENTS.md`, the reference for AI coding agents, at its root next to the README.
 
+### Fixes
+
+- **A `rate_limited` failure says which limit was hit and when its window ends.** When the server explains a `rate_limited` answer (`limit`, `limitPerMinute` and `retryAfter` in the body, from `/auth/validate`, `/auth/renew`, `/auth/heartbeat`, `/auth/offline/activate` and `/auth/selfban`), the failure's message is, for example, `rate_limited: this license was checked more than 20 times in the last minute; retry in 37 seconds`. It is the message of the exception `Login()` reports as `login_failed`, of `ValidateLicenseResult.Error`, of a check-in's or renewal's `heartbeat_failed` exception, and of the exceptions `ActivateOffline()` and `SelfBan()` throw. The code is unchanged: `AuthForgeException.Code`, `LastFailure.Code` and `ValidateLicenseResult.ErrorCode` are still exactly `rate_limited`, the failure is still transient, and the stderr warning still prints the code. Code that compared the message of the `ArgumentException` from `Login()` or `SelfBan()` with `"rate_limited"` must compare the code, or the part of the message before the first `:`. The text comes from the server's unsigned answer and is for display only: the SDK builds it from its own sentences and two checked numbers, copies no text from the server, decides nothing from it and waits on nothing because of it; the retries are still after 2s, then 5s. An older server, or an answer without usable fields, gives the bare `rate_limited` as before.
+
 ## 3.0.1
 
 ### Package

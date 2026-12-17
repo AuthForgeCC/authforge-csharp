@@ -788,9 +788,366 @@ public class HeartbeatTests
         Assert.Empty(harness.Failures);
     }
 
+    private const string LicenseLimitMessage =
+        "rate_limited: this license was checked more than 20 times in the last minute; retry in 37 seconds";
+
+    // limit, limitPerMinute and retryAfter are the raw JSON values of the 429 body (null: field absent).
+    [Theory]
+    // The five limits.
+    [InlineData("\"license\"", "20", "37", LicenseLimitMessage)]
+    [InlineData("\"seat\"", "20", "1", "rate_limited: this device checked this license more than 20 times in the last minute; retry in 1 second")]
+    [InlineData("\"device\"", "6", "60", "rate_limited: this device checked this license more than 6 times in the last minute; retry in 60 seconds")]
+    [InlineData("\"shared_license\"", "300", "12", "rate_limited: this license was checked more than 300 times in the last minute across all its devices; retry in 12 seconds")]
+    [InlineData("\"ip\"", "30", "5", "rate_limited: this IP address sent more than 30 requests in the last minute; retry in 5 seconds")]
+    [InlineData("\"license\"", "1", "2", "rate_limited: this license was checked more than 1 times in the last minute; retry in 2 seconds")]
+    [InlineData("\"license\"", "100000", "37", "rate_limited: this license was checked more than 100000 times in the last minute; retry in 37 seconds")]
+    // No usable retryAfter: the limit part alone.
+    [InlineData("\"license\"", "20", null, "rate_limited: this license was checked more than 20 times in the last minute")]
+    [InlineData("\"license\"", "20", "61", "rate_limited: this license was checked more than 20 times in the last minute")]
+    [InlineData("\"license\"", "20", "0", "rate_limited: this license was checked more than 20 times in the last minute")]
+    [InlineData("\"license\"", "20", "-5", "rate_limited: this license was checked more than 20 times in the last minute")]
+    [InlineData("\"license\"", "20", "3600", "rate_limited: this license was checked more than 20 times in the last minute")]
+    [InlineData("\"license\"", "20", "\"37\"", "rate_limited: this license was checked more than 20 times in the last minute")]
+    [InlineData("\"license\"", "20", "37.5", "rate_limited: this license was checked more than 20 times in the last minute")]
+    [InlineData("\"license\"", "20", "true", "rate_limited: this license was checked more than 20 times in the last minute")]
+    [InlineData("\"license\"", "20", "null", "rate_limited: this license was checked more than 20 times in the last minute")]
+    // No usable limit or limitPerMinute (the limit part needs both): the retry part alone.
+    [InlineData("\"galaxy\"", "20", "37", "rate_limited: retry in 37 seconds")]
+    [InlineData("\"License\"", "20", "37", "rate_limited: retry in 37 seconds")]
+    [InlineData("\" license\"", "20", "37", "rate_limited: retry in 37 seconds")]
+    [InlineData("\"\"", "20", "37", "rate_limited: retry in 37 seconds")]
+    [InlineData("7", "20", "37", "rate_limited: retry in 37 seconds")]
+    [InlineData("null", "20", "37", "rate_limited: retry in 37 seconds")]
+    [InlineData("[\"license\"]", "20", "37", "rate_limited: retry in 37 seconds")]
+    [InlineData(null, "20", "37", "rate_limited: retry in 37 seconds")]
+    [InlineData("\"license\"", null, "37", "rate_limited: retry in 37 seconds")]
+    [InlineData("\"license\"", "\"20\"", "37", "rate_limited: retry in 37 seconds")]
+    [InlineData("\"license\"", "20.5", "37", "rate_limited: retry in 37 seconds")]
+    [InlineData("\"license\"", "0", "37", "rate_limited: retry in 37 seconds")]
+    [InlineData("\"license\"", "-20", "37", "rate_limited: retry in 37 seconds")]
+    [InlineData("\"license\"", "100001", "37", "rate_limited: retry in 37 seconds")]
+    [InlineData("\"license\"", "99999999999999999999", "37", "rate_limited: retry in 37 seconds")]
+    [InlineData("\"license\"", "true", "37", "rate_limited: retry in 37 seconds")]
+    [InlineData("\"license\"", "null", "37", "rate_limited: retry in 37 seconds")]
+    [InlineData(null, null, "1", "rate_limited: retry in 1 second")]
+    // Only a number written as a whole number counts: 20.0 and 2e1 are not what the server sends.
+    [InlineData("\"license\"", "20.0", "37", "rate_limited: retry in 37 seconds")]
+    [InlineData("\"license\"", "2e1", "37", "rate_limited: retry in 37 seconds")]
+    [InlineData("\"license\"", "20", "37.0", "rate_limited: this license was checked more than 20 times in the last minute")]
+    // Nothing usable, or an older server's bare answer: the bare code, as before.
+    [InlineData("\"galaxy\"", "\"20\"", "61", "rate_limited")]
+    [InlineData("\"license\"", null, null, "rate_limited")]
+    [InlineData(null, "20", null, "rate_limited")]
+    [InlineData(null, null, null, "rate_limited")]
+    public void RateLimited_MessageExplainsTheLimit_AndTheCodeStaysRateLimited(
+        string? limit,
+        string? limitPerMinute,
+        string? retryAfter,
+        string expectedMessage)
+    {
+        using var server = ScriptedServer.Respond((429, RateLimitedBody(limit, limitPerMinute, retryAfter)));
+        using var harness = new Harness(server.BaseUrl);
+
+        var result = harness.Client.ValidateLicense("license-key");
+
+        Assert.False(result.Valid);
+        Assert.Equal("rate_limited", result.ErrorCode);
+        Assert.True(AuthForgeClient.IsTransientError(result.ErrorCode));
+        Assert.Equal(expectedMessage, Assert.IsType<ArgumentException>(result.Error).Message);
+        // The code read back from the message, as LastFailure.Code is for a failed Login().
+        Assert.Equal("rate_limited", AuthForgeClient.NormalizeHeartbeatError(result.Error!).Code);
+        // The retries are the same three attempts whatever retryAfter says.
+        Assert.Equal(3, server.RequestCount);
+        Assert.Equal(new[] { TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(5) }, harness.Sleeps);
+        Assert.Empty(harness.Failures);
+    }
+
+    [Theory]
+    [InlineData("<script>alert(1)</script>")]
+    [InlineData("license; retry in 9999 seconds")]
+    [InlineData("LICENSE")]
+    public void RateLimited_UnknownLimitText_NeverReachesTheFailure(string limitText)
+    {
+        var body = RateLimitedBody(JsonSerializer.Serialize(limitText), "20", "37");
+        using var server = ScriptedServer.Respond((429, body));
+        using var harness = new Harness(server.BaseUrl, withOnFailure: false);
+        harness.SeedOnlineSession();
+
+        var result = harness.Client.ValidateLicense("license-key");
+        Assert.False(harness.Client.Login("license-key"));
+        var login = harness.Client.LastFailure!;
+        harness.SeedOnlineSession();
+        Assert.True(harness.Client.HeartbeatTick());
+        var checkIn = harness.Client.LastFailure!;
+
+        var shown = new[]
+        {
+            result.ErrorCode!, result.Error!.Message,
+            login.Code, login.ToString(), login.Exception!.Message,
+            checkIn.Code, checkIn.ToString(), checkIn.Exception!.Message,
+        }.Concat(harness.Warnings).ToList();
+        Assert.All(shown, text => Assert.DoesNotContain(limitText, text, StringComparison.Ordinal));
+        Assert.Equal("rate_limited: retry in 37 seconds", result.Error!.Message);
+        Assert.Equal("rate_limited: retry in 37 seconds", login.Exception!.Message);
+        Assert.Equal("rate_limited: retry in 37 seconds", checkIn.Exception!.Message);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void RateLimited_Login_ReportsTheExplanation(bool explained)
+    {
+        var body = explained ? RateLimitedBody("\"license\"", "20", "60") : RateLimitedBody();
+        var expectedMessage = explained
+            ? "rate_limited: this license was checked more than 20 times in the last minute; retry in 60 seconds"
+            : "rate_limited";
+        using var server = ScriptedServer.Respond((429, body));
+        using var harness = new Harness(server.BaseUrl);
+
+        Assert.False(harness.Client.Login("license-key"));
+
+        var (reason, error) = Assert.Single(harness.Failures);
+        Assert.Equal("login_failed", reason);
+        Assert.Equal(expectedMessage, Assert.IsType<ArgumentException>(error).Message);
+        var last = harness.Client.LastFailure!;
+        Assert.Equal("login_failed", last.Reason);
+        Assert.Equal("rate_limited", last.Code);
+        Assert.Equal("login_failed: rate_limited", last.ToString());
+        Assert.Same(error, last.Exception);
+        Assert.True(AuthForgeClient.IsTransientError(last.Code));
+        Assert.False(harness.Client.IsAuthenticated());
+        // Three attempts, 2 s and 5 s apart: a retryAfter of 60 makes nothing wait 60 s.
+        Assert.Equal(new[] { "/auth/validate", "/auth/validate", "/auth/validate" }, server.Paths);
+        Assert.Equal(new[] { TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(5) }, harness.Sleeps);
+        Assert.Empty(harness.Exits);
+    }
+
+    [Fact]
+    public void RateLimited_CheckIn_ReportsTheExplanation_AndKeepsTheSession()
+    {
+        using var server = ScriptedServer.Respond((429, RateLimitedBody("\"license\"", "6", "60")));
+        using var harness = new Harness(server.BaseUrl);
+        harness.SeedOnlineSession();
+
+        Assert.True(harness.Client.HeartbeatTick());
+
+        var failure = harness.SingleFailure();
+        Assert.Equal("rate_limited", failure.Code);
+        Assert.Equal(
+            "rate_limited: this license was checked more than 6 times in the last minute; retry in 60 seconds",
+            failure.Message);
+        Assert.True(failure.IsTransient);
+        Assert.Equal("rate_limited", harness.Client.LastFailure!.Code);
+        Assert.True(harness.Client.IsAuthenticated());
+        Assert.Equal(new[] { "/auth/heartbeat", "/auth/heartbeat", "/auth/heartbeat" }, server.Paths);
+        Assert.Equal(new[] { TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(5) }, harness.Sleeps);
+    }
+
+    [Fact]
+    public void RateLimited_CheckInWithoutOnFailure_WarnsWithTheCodeOnly()
+    {
+        using var server = ScriptedServer.Respond((429, RateLimitedBody("\"license\"", "6", "37")));
+        using var harness = new Harness(server.BaseUrl, withOnFailure: false);
+        harness.SeedOnlineSession();
+
+        Assert.True(harness.Client.HeartbeatTick());
+
+        Assert.Equal(
+            new[] { "AuthForge: background check failed (rate_limited); retrying next interval" },
+            harness.Warnings);
+        var last = harness.Client.LastFailure!;
+        Assert.Equal("rate_limited", last.Code);
+        Assert.Equal(
+            "rate_limited: this license was checked more than 6 times in the last minute; retry in 37 seconds",
+            last.Exception!.Message);
+        Assert.True(harness.Client.IsAuthenticated());
+        Assert.Empty(harness.Exits);
+    }
+
+    [Fact]
+    public void RateLimited_Renewal_ReportsTheExplanation_AndKeepsTheSession()
+    {
+        using var server = ScriptedServer.Respond((401, FailedBody("session_expired")));
+        server.Script = index => index == 0
+            ? (401, FailedBody("session_expired"))
+            : (429, RateLimitedBody("\"license\"", "20", "37"));
+        using var harness = new Harness(server.BaseUrl);
+        harness.SeedOnlineSession();
+
+        Assert.True(harness.Client.HeartbeatTick());
+
+        var failure = harness.SingleFailure();
+        Assert.Equal("rate_limited", failure.Code);
+        Assert.Equal(LicenseLimitMessage, failure.Message);
+        Assert.True(failure.IsTransient);
+        Assert.True(harness.Client.IsAuthenticated());
+        Assert.Equal(new[] { "/auth/heartbeat", "/auth/renew", "/auth/renew", "/auth/renew" }, server.Paths);
+        Assert.Equal(new[] { TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(5) }, harness.Sleeps);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void RateLimited_ActivateOffline_ThrowsTheExplanation(bool explained)
+    {
+        var body = explained ? RateLimitedBody("\"ip\"", "30", "5") : RateLimitedBody();
+        using var server = ScriptedServer.Respond((429, body));
+        using var harness = new Harness(server.BaseUrl);
+
+        var ex = Assert.Throws<AuthForgeException>(() => harness.Client.ActivateOffline("license-key"));
+
+        Assert.Equal("rate_limited", ex.Code);
+        Assert.Equal(
+            explained
+                ? "rate_limited: this IP address sent more than 30 requests in the last minute; retry in 5 seconds"
+                : "rate_limited",
+            ex.Message);
+        Assert.True(ex.IsTransient);
+        Assert.False(harness.Client.IsAuthenticated());
+        Assert.Equal(
+            new[] { "/auth/offline/activate", "/auth/offline/activate", "/auth/offline/activate" },
+            server.Paths);
+        Assert.Equal(new[] { TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(5) }, harness.Sleeps);
+        Assert.Empty(harness.Failures);
+        Assert.Empty(harness.Exits);
+    }
+
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public void RateLimited_SelfBan_ThrowsTheExplanation(bool withSession, bool explained)
+    {
+        var body = explained ? RateLimitedBody("\"ip\"", "30", "5") : RateLimitedBody();
+        using var server = ScriptedServer.Respond((429, body));
+        using var harness = new Harness(server.BaseUrl);
+
+        var ex = Assert.Throws<ArgumentException>(() => withSession
+            ? harness.Client.SelfBan(sessionToken: "session-token")
+            : harness.Client.SelfBan(licenseKey: "license-key"));
+
+        Assert.Equal(
+            explained
+                ? "rate_limited: this IP address sent more than 30 requests in the last minute; retry in 5 seconds"
+                : "rate_limited",
+            ex.Message);
+        Assert.Equal("rate_limited", AuthForgeClient.NormalizeHeartbeatError(ex).Code);
+        Assert.Equal(new[] { "/auth/selfban", "/auth/selfban", "/auth/selfban" }, server.Paths);
+        Assert.Equal(new[] { TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(5) }, harness.Sleeps);
+        Assert.Empty(harness.Failures);
+        Assert.Empty(harness.Exits);
+    }
+
+    [Fact]
+    public void RateLimited_MessageComesFromTheLastAttempt()
+    {
+        using var server = ScriptedServer.Respond((429, RateLimitedBody()));
+        server.Script = index => index switch
+        {
+            0 => (429, RateLimitedBody("\"license\"", "20", "37")),
+            1 => (429, RateLimitedBody()),
+            _ => (429, RateLimitedBody("\"ip\"", "30", "5")),
+        };
+        using var harness = new Harness(server.BaseUrl);
+
+        var result = harness.Client.ValidateLicense("license-key");
+
+        Assert.Equal("rate_limited", result.ErrorCode);
+        Assert.Equal(
+            "rate_limited: this IP address sent more than 30 requests in the last minute; retry in 5 seconds",
+            result.Error!.Message);
+        Assert.Equal(3, server.RequestCount);
+    }
+
+    [Fact]
+    public void RateLimited_ExplainedOnlyOnEarlierAttempts_EndsAsTheBareCode()
+    {
+        using var server = ScriptedServer.Respond((429, RateLimitedBody()));
+        server.Script = index => index < 2
+            ? (429, RateLimitedBody("\"license\"", "20", "37"))
+            : (429, RateLimitedBody());
+        using var harness = new Harness(server.BaseUrl);
+
+        var result = harness.Client.ValidateLicense("license-key");
+
+        Assert.Equal("rate_limited", result.ErrorCode);
+        Assert.Equal("rate_limited", result.Error!.Message);
+        Assert.Equal(3, server.RequestCount);
+    }
+
+    [Theory]
+    [InlineData("{\"message\":\"Too Many Requests\"}")]
+    [InlineData("{\"message\":\"Too Many Requests\",\"limit\":\"license\",\"limitPerMinute\":20,\"retryAfter\":37}")]
+    public void Gateway429WithoutErrorCode_IsReportedAsBefore(string body)
+    {
+        using var server = ScriptedServer.Respond((429, body));
+        using var harness = new Harness(server.BaseUrl);
+        harness.SeedOnlineSession();
+
+        var result = harness.Client.ValidateLicense("license-key");
+
+        Assert.False(result.Valid);
+        Assert.Equal("unknown_error", result.ErrorCode);
+        Assert.Equal("unknown_error", Assert.IsType<ArgumentException>(result.Error).Message);
+        Assert.Equal(3, server.RequestCount);
+        Assert.Equal(new[] { TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(5) }, harness.Sleeps);
+
+        Assert.True(harness.Client.HeartbeatTick());
+
+        var failure = harness.SingleFailure();
+        Assert.Equal("unexpected_response", failure.Code);
+        Assert.Equal("unexpected_response: status=<missing>, error=<missing>", failure.Message);
+        Assert.True(failure.IsTransient);
+        Assert.Equal(6, server.RequestCount);
+    }
+
+    [Fact]
+    public void LimitFields_OnAnotherErrorCode_AreIgnored()
+    {
+        const string body =
+            "{\"status\":\"failed\",\"error\":\"no_credits\",\"limit\":\"license\",\"limitPerMinute\":20,\"retryAfter\":37}";
+        using var server = ScriptedServer.Respond((429, body));
+        using var harness = new Harness(server.BaseUrl);
+        harness.SeedOnlineSession();
+
+        var result = harness.Client.ValidateLicense("license-key");
+        Assert.True(harness.Client.HeartbeatTick());
+
+        Assert.Equal("no_credits", result.ErrorCode);
+        Assert.Equal("no_credits", Assert.IsType<ArgumentException>(result.Error).Message);
+        var failure = harness.SingleFailure();
+        Assert.Equal("no_credits", failure.Code);
+        Assert.Equal("no_credits", failure.Message);
+        Assert.Equal(2, server.RequestCount);
+        Assert.Empty(harness.Sleeps);
+    }
+
     private static string FailedBody(string code)
     {
         return JsonSerializer.Serialize(new Dictionary<string, object?> { ["status"] = "failed", ["error"] = code });
+    }
+
+    /// <summary>
+    /// A <c>rate_limited</c> answer; each argument is the raw JSON value of its field, or
+    /// <c>null</c> to leave the field out. Without arguments it is an older server's answer.
+    /// </summary>
+    private static string RateLimitedBody(string? limit = null, string? limitPerMinute = null, string? retryAfter = null)
+    {
+        var body = new StringBuilder("{\"status\":\"failed\",\"error\":\"rate_limited\"");
+        if (limit is not null)
+        {
+            body.Append(",\"limit\":").Append(limit);
+        }
+        if (limitPerMinute is not null)
+        {
+            body.Append(",\"limitPerMinute\":").Append(limitPerMinute);
+        }
+        if (retryAfter is not null)
+        {
+            body.Append(",\"retryAfter\":").Append(retryAfter);
+        }
+        return body.Append('}').ToString();
     }
 
     private static string SuccessBody(string payload, string signature)

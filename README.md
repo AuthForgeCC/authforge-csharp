@@ -66,7 +66,11 @@ if (client.Login(key))
 else
 {
     // LastFailure says why: invalid_key, expired, hwid_mismatch, network_error, ...
-    Console.WriteLine($"License check failed: {client.LastFailure?.Code}");
+    var failure = client.LastFailure;
+    Console.WriteLine($"License check failed: {failure?.Code}");
+    // The message, when it says more than the code: which rate limit was hit, why the request failed.
+    var detail = failure?.Exception?.Message;
+    if (!string.IsNullOrEmpty(detail) && detail != failure?.Code) Console.WriteLine(detail);
     Environment.Exit(1); // your app's choice: the SDK itself does not exit
 }
 ```

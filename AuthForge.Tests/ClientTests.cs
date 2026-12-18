@@ -60,13 +60,74 @@ public class ClientTests
         Assert.False(client.OnlineHeartbeat);
     }
 
-    [Fact]
-    public void Constructor_EmptyAppSecret_IsAllowed()
+    [Theory]
+    [InlineData("")]
+    [InlineData(null)]
+    public void Constructor_EmptyAppSecret_IsAllowed_AndLoginSendsNoAppSecret(string? appSecret)
     {
-        var client = new AuthForgeClient("a", "", TestPublicKey, apiBaseUrl: "http://127.0.0.1");
-        Assert.Equal("", client.AppSecret);
-        var empty = Assert.Throws<ArgumentException>(() => client.Login("XXXX-XXXX-XXXX-XXXX"));
-        Assert.Contains("app_secret is required for online APIs", empty.Message);
+        var port = GetFreeTcpPort();
+        var prefix = $"http://127.0.0.1:{port}/";
+        using var listener = new HttpListener();
+        listener.Prefixes.Add(prefix);
+        listener.Start();
+
+        var bodies = new List<string>();
+        var serverThread = new Thread(() =>
+        {
+            try
+            {
+                while (true)
+                {
+                    var context = listener.GetContext();
+                    using var reader = new StreamReader(context.Request.InputStream, Encoding.UTF8);
+                    var raw = reader.ReadToEnd();
+                    lock (bodies)
+                    {
+                        bodies.Add(context.Request.Url!.AbsolutePath + " " + raw);
+                    }
+                    var buffer = Encoding.UTF8.GetBytes("{\"status\":\"failed\",\"error\":\"invalid_key\"}");
+                    context.Response.StatusCode = 401;
+                    context.Response.ContentType = "application/json";
+                    context.Response.OutputStream.Write(buffer, 0, buffer.Length);
+                    context.Response.Close();
+                }
+            }
+            catch (Exception ex) when (ex is HttpListenerException || ex is ObjectDisposedException || ex is InvalidOperationException)
+            {
+                // The listener was stopped.
+            }
+        })
+        {
+            IsBackground = true,
+        };
+        serverThread.Start();
+
+        try
+        {
+            var client = new AuthForgeClient("a", appSecret, TestPublicKey, apiBaseUrl: prefix.TrimEnd('/'), hwidOverride: "test-hwid");
+            Assert.Equal("", client.AppSecret);
+
+            // No local refusal for the missing secret: the request goes out, without the field.
+            Assert.False(client.Login("XXXX-XXXX-XXXX-XXXX"));
+
+            Assert.Equal("invalid_key", client.LastFailure!.Code);
+            string sent;
+            lock (bodies)
+            {
+                sent = Assert.Single(bodies);
+            }
+            Assert.StartsWith("/auth/validate ", sent, StringComparison.Ordinal);
+            using var doc = JsonDocument.Parse(sent.Substring("/auth/validate ".Length));
+            Assert.Equal(
+                new[] { "appId", "licenseKey", "hwid", "nonce" },
+                doc.RootElement.EnumerateObject().Select(p => p.Name));
+            Assert.Equal("XXXX-XXXX-XXXX-XXXX", doc.RootElement.GetProperty("licenseKey").GetString());
+        }
+        finally
+        {
+            listener.Stop();
+            listener.Close();
+        }
     }
 
     [Fact]

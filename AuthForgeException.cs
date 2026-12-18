@@ -11,6 +11,10 @@ namespace AuthForge
     /// A <c>rate_limited</c> failure keeps that <see cref="Code"/>, and its message adds what
     /// the server said about the limit: <c>rate_limited: this license was checked more than
     /// 20 times in the last minute; retry in 37 seconds</c>.
+    /// An <c>app_secret_required</c> failure (the app requires its app secret and the client
+    /// sent none; definitive) keeps that <see cref="Code"/>, and its message adds what to
+    /// change: pass <c>appSecret</c>, or stop requiring it in the dashboard under the app's
+    /// Settings, General, "App secret requirement".
     /// </summary>
     public sealed class AuthForgeException : Exception
     {

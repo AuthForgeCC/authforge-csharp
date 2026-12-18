@@ -307,6 +307,7 @@ public class RenewalTests
     [InlineData(403, "revoked")]
     [InlineData(403, "expired")]
     [InlineData(401, "invalid_app")]
+    [InlineData(401, "app_secret_required")]
     public void Renewal_DefinitiveAnswer_EndsTheSessionWithItsCode(int status, string code)
     {
         var clock = new FakeClock();
@@ -632,6 +633,268 @@ public class RenewalTests
         Assert.Equal(SessionKind.Offline, client.GetSessionKind());
     }
 
+    // The app secret is optional: a client without one sends no appSecret field, one with a
+    // secret sends it as before, and app_secret_required is a definitive answer whose message
+    // says what to change.
+
+    private const string AppSecretRequiredMessage =
+        "app_secret_required: this app requires its app secret and the request sent none. Give the client the app "
+        + "secret, or stop requiring it in the AuthForge dashboard: the app's Settings, General, App secret requirement";
+
+    private static readonly string[] KeyOnlyFields = { "appId", "licenseKey", "hwid", "nonce" };
+    private static readonly string[] WithSecretFields = { "appId", "appSecret", "licenseKey", "hwid", "nonce" };
+    private static readonly string[] CheckInFields = { "appId", "sessionToken", "nonce", "hwid" };
+
+    /// <summary>
+    /// The five calls that can carry the app secret, and a check-in, against a server that
+    /// admits everything: login, ValidateLicense, a check-in answered session_expired and
+    /// the renewal after it, SelfBan before a session, and ActivateOffline (answered
+    /// invalid_key; only its request matters here). Returns the six requests in that order.
+    /// </summary>
+    private static IReadOnlyList<RecordedRequest> RunTheCalls(string? appSecret, int? ttlSeconds = null)
+    {
+        var clock = new FakeClock();
+        using var api = new FakeApi(r => r.Path switch
+        {
+            "/auth/heartbeat" => Failed(401, "session_expired"),
+            "/auth/selfban" => (200, "{\"status\":\"ok\"}"),
+            "/auth/offline/activate" => Failed(401, "invalid_key"),
+            _ => Session(r, clock.Wall),
+        });
+        using var harness = new Harness(api.BaseUrl, clock, onlineHeartbeat: true, ttlSeconds: ttlSeconds, appSecret: appSecret);
+
+        Assert.True(harness.Client.Login(LicenseKey));
+        Assert.True(harness.Client.ValidateLicense(LicenseKey).Valid);
+        clock.Advance(60);
+        Assert.True(harness.Client.HeartbeatTick());
+        Assert.True(harness.Client.IsAuthenticated());
+        harness.Client.Logout();
+        harness.Client.SelfBan(licenseKey: LicenseKey);
+        Assert.Equal("invalid_key", Assert.Throws<AuthForgeException>(() => harness.Client.ActivateOffline(LicenseKey)).Code);
+
+        Assert.Empty(harness.Failures);
+        Assert.Empty(harness.Sleeps);
+        Assert.Equal(
+            new[] { "/auth/validate", "/auth/validate", "/auth/heartbeat", "/auth/renew", "/auth/selfban", "/auth/offline/activate" },
+            api.Paths);
+        return api.Requests;
+    }
+
+    [Theory]
+    [InlineData("", null)]
+    [InlineData(null, null)]
+    [InlineData("", 7200)]
+    [InlineData(null, 7200)]
+    public void WithoutAnAppSecret_NoCallSendsTheField(string? appSecret, int? ttlSeconds)
+    {
+        var requests = RunTheCalls(appSecret, ttlSeconds);
+        var (login, validate, checkIn, renew, selfBan, activate) =
+            (requests[0], requests[1], requests[2], requests[3], requests[4], requests[5]);
+
+        // The raw JSON keys: a field sent empty or null would be among them.
+        Assert.All(requests, r => Assert.DoesNotContain("appSecret", r.Keys));
+        var withTtl = ttlSeconds is null ? KeyOnlyFields : KeyOnlyFields.Append("ttlSeconds").ToArray();
+        Assert.Equal(withTtl, login.Keys);
+        Assert.Equal(withTtl, validate.Keys);
+        Assert.Equal(withTtl, renew.Keys);
+        Assert.Equal(KeyOnlyFields, activate.Keys);
+        Assert.Equal(KeyOnlyFields.Concat(new[] { "revokeLicense", "blacklistHwid", "blacklistIp" }), selfBan.Keys);
+        Assert.Equal(CheckInFields, checkIn.Keys);
+        foreach (var request in new[] { login, validate, renew, selfBan, activate })
+        {
+            Assert.Equal(AppId, request.Str("appId"));
+            Assert.Equal(LicenseKey, request.Str("licenseKey"));
+            Assert.Equal(Hwid, request.Str("hwid"));
+            Assert.False(string.IsNullOrEmpty(request.Str("nonce")));
+        }
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(7200)]
+    public void WithAnAppSecret_EveryCallSendsIt_WithTheSameKeysAsBefore(int? ttlSeconds)
+    {
+        var requests = RunTheCalls(AppSecret, ttlSeconds);
+        var (login, validate, checkIn, renew, selfBan, activate) =
+            (requests[0], requests[1], requests[2], requests[3], requests[4], requests[5]);
+
+        foreach (var request in new[] { login, validate, renew, selfBan, activate })
+        {
+            Assert.Equal(AppSecret, request.Str("appSecret"));
+        }
+        var withTtl = ttlSeconds is null ? WithSecretFields : WithSecretFields.Append("ttlSeconds").ToArray();
+        Assert.Equal(withTtl, login.Keys);
+        Assert.Equal(withTtl, validate.Keys);
+        Assert.Equal(withTtl, renew.Keys);
+        Assert.Equal(WithSecretFields, activate.Keys);
+        Assert.Equal(WithSecretFields.Concat(new[] { "revokeLicense", "blacklistHwid", "blacklistIp" }), selfBan.Keys);
+        // A check-in never carried the secret.
+        Assert.Equal(CheckInFields, checkIn.Keys);
+    }
+
+    [Fact]
+    public void AppSecretRequired_IsAKnownDefinitiveCode()
+    {
+        Assert.Contains("app_secret_required", AuthForgeClient.DefinitiveErrorCodes);
+        Assert.False(AuthForgeClient.IsTransientError("app_secret_required"));
+        var bare = new AuthForgeException("app_secret_required");
+        Assert.True(bare.IsFatal);
+        Assert.False(bare.IsTransient);
+        Assert.Equal(AppSecretRequiredMessage, AuthForgeClient.AppSecretRequiredMessage);
+        Assert.StartsWith("app_secret_required: ", AppSecretRequiredMessage, StringComparison.Ordinal);
+        Assert.EndsWith(
+            "AuthForge dashboard: the app's Settings, General, App secret requirement",
+            AppSecretRequiredMessage,
+            StringComparison.Ordinal);
+
+        // Known: only a known code is read from "status" when the answer has no "error".
+        var clock = new FakeClock();
+        using var api = new FakeApi(r => r.Path == "/auth/validate"
+            ? (401, "{\"status\":\"app_secret_required\"}")
+            : (401, "{\"status\":\"some_new_code\"}"));
+        using var harness = new Harness(api.BaseUrl, clock, appSecret: null);
+        var result = harness.Client.ValidateLicense(LicenseKey);
+        Assert.Equal("app_secret_required", result.ErrorCode);
+        Assert.Equal(AppSecretRequiredMessage, result.Error!.Message);
+        Assert.Equal("unknown_error", Assert.Throws<ArgumentException>(() => harness.Client.SelfBan(licenseKey: LicenseKey)).Message);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData(null)]
+    public void AppSecretRequired_EveryCallFailsAfterOneRequest_WithTheCodeAndWhatToChange(string? appSecret)
+    {
+        var clock = new FakeClock();
+        using var api = new FakeApi(_ => Failed(401, "app_secret_required"));
+        using var harness = new Harness(api.BaseUrl, clock, appSecret: appSecret);
+
+        Assert.False(harness.Client.Login(LicenseKey));
+
+        // A definitive answer is not retried.
+        Assert.Equal(new[] { "/auth/validate" }, api.Paths);
+        var (reason, error) = Assert.Single(harness.Failures);
+        Assert.Equal("login_failed", reason);
+        Assert.Equal(AppSecretRequiredMessage, Assert.IsType<ArgumentException>(error).Message);
+        var last = harness.Client.LastFailure!;
+        Assert.Equal("login_failed", last.Reason);
+        Assert.Equal("app_secret_required", last.Code);
+        Assert.Equal("login_failed: app_secret_required", last.ToString());
+        Assert.Same(error, last.Exception);
+        Assert.False(AuthForgeClient.IsTransientError(last.Code));
+        Assert.False(harness.Client.IsAuthenticated());
+
+        var result = harness.Client.ValidateLicense(LicenseKey);
+        Assert.False(result.Valid);
+        // The code stays bare; what to change is in the message.
+        Assert.Equal("app_secret_required", result.ErrorCode);
+        Assert.Equal(AppSecretRequiredMessage, Assert.IsType<ArgumentException>(result.Error).Message);
+        Assert.Equal("app_secret_required", AuthForgeClient.NormalizeHeartbeatError(result.Error!).Code);
+        Assert.Equal(2, api.Requests.Count);
+
+        var selfBan = Assert.Throws<ArgumentException>(() => harness.Client.SelfBan(licenseKey: LicenseKey));
+        Assert.Equal(AppSecretRequiredMessage, selfBan.Message);
+        Assert.Equal("app_secret_required", AuthForgeClient.NormalizeHeartbeatError(selfBan).Code);
+        Assert.Equal(3, api.Requests.Count);
+
+        var activate = Assert.Throws<AuthForgeException>(() => harness.Client.ActivateOffline(LicenseKey));
+        Assert.Equal("app_secret_required", activate.Code);
+        Assert.Equal(AppSecretRequiredMessage, activate.Message);
+        Assert.True(activate.IsFatal);
+        Assert.Equal(
+            new[] { "/auth/validate", "/auth/validate", "/auth/selfban", "/auth/offline/activate" },
+            api.Paths);
+
+        Assert.All(api.Requests, r => Assert.DoesNotContain("appSecret", r.Keys));
+        Assert.False(harness.Client.IsAuthenticated());
+        // Only Login() reports to onFailure; nothing waited to retry and nothing exited.
+        Assert.Single(harness.Failures);
+        Assert.Empty(harness.Sleeps);
+        Assert.Empty(harness.Warnings);
+        Assert.Empty(harness.Exits);
+    }
+
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    public void Renewal_AnsweredAppSecretRequired_EndsTheSession_AndNothingIsSentAfterwards(bool onlineHeartbeat, bool withOnFailure)
+    {
+        var clock = new FakeClock();
+        using var api = new FakeApi(r => r.Path switch
+        {
+            "/auth/validate" => Session(r, clock.Wall),
+            "/auth/heartbeat" => Failed(401, "session_expired"),
+            _ => Failed(401, "app_secret_required"),
+        });
+        using var harness = new Harness(api.BaseUrl, clock, onlineHeartbeat: onlineHeartbeat, withOnFailure: withOnFailure, appSecret: null);
+
+        Assert.True(harness.Client.Login(LicenseKey));
+        clock.Advance(onlineHeartbeat ? 60 : Lifetime);
+        Assert.False(harness.Client.HeartbeatTick());
+
+        var expectedPaths = onlineHeartbeat
+            ? new[] { "/auth/validate", "/auth/heartbeat", "/auth/renew" }
+            : new[] { "/auth/validate", "/auth/renew" };
+        Assert.Equal(expectedPaths, api.Paths);
+        Assert.Equal(KeyOnlyFields, api.Requests[^1].Keys);
+
+        var last = harness.Client.LastFailure!;
+        Assert.Equal("heartbeat_failed", last.Reason);
+        Assert.Equal("app_secret_required", last.Code);
+        var failure = Assert.IsType<AuthForgeException>(last.Exception);
+        Assert.Equal("app_secret_required", failure.Code);
+        Assert.Equal(AppSecretRequiredMessage, failure.Message);
+        Assert.True(failure.IsFatal);
+        if (withOnFailure)
+        {
+            var (reason, error) = Assert.Single(harness.Failures);
+            Assert.Equal("heartbeat_failed", reason);
+            Assert.Same(failure, error);
+            Assert.Empty(harness.Warnings);
+        }
+        else
+        {
+            // The stderr line carries the code only.
+            Assert.Equal(new[] { "AuthForge: session ended (app_secret_required)" }, harness.Warnings);
+        }
+        Assert.False(harness.Client.IsAuthenticated());
+        Assert.Null(harness.Client.GetSessionKind());
+
+        // Nothing is sent after the session ended, and nothing was retried.
+        clock.Advance(60);
+        Assert.False(harness.Client.HeartbeatTick());
+        Assert.Equal(expectedPaths, api.Paths);
+        Assert.Empty(harness.Sleeps);
+        Assert.Empty(harness.Exits);
+    }
+
+    [Theory]
+    [InlineData(AppSecret)]
+    [InlineData("")]
+    public void Renewal_WithoutALicenseKey_IsStillRefusedLocally(string appSecret)
+    {
+        var clock = new FakeClock();
+        using var api = new FakeApi(r => Session(r, clock.Wall));
+        using var harness = new Harness(api.BaseUrl, clock, appSecret: appSecret);
+
+        Assert.True(harness.Client.Login(LicenseKey));
+        typeof(AuthForgeClient)
+            .GetField("_licenseKey", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+            .SetValue(harness.Client, null);
+        clock.Advance(Lifetime);
+        Assert.False(harness.Client.HeartbeatTick());
+
+        // No renewal was sent: there is nothing to renew the session with.
+        Assert.Equal(new[] { "/auth/validate" }, api.Paths);
+        var (reason, error) = Assert.Single(harness.Failures);
+        Assert.Equal("heartbeat_failed", reason);
+        var failure = Assert.IsType<AuthForgeException>(error);
+        Assert.Equal("session_expired", failure.Code);
+        Assert.Equal("missing_license_key", Assert.IsType<AuthForgeException>(failure.InnerException).Code);
+        Assert.False(harness.Client.IsAuthenticated());
+    }
+
     private static void WithVariables(Dictionary<string, object?> payload)
     {
         payload["appVariables"] = new Dictionary<string, object?> { ["tier"] = "pro" };
@@ -710,11 +973,12 @@ public class RenewalTests
             bool onlineHeartbeat = false,
             bool autoRenew = true,
             bool withOnFailure = true,
-            int? ttlSeconds = null)
+            int? ttlSeconds = null,
+            string? appSecret = AppSecret)
         {
             Client = new AuthForgeClient(
                 AppId,
-                AppSecret,
+                appSecret,
                 PublicKey,
                 onlineHeartbeat: onlineHeartbeat,
                 heartbeatInterval: 900,
@@ -793,7 +1057,8 @@ public class RenewalTests
         }
     }
 
-    private sealed record RecordedRequest(int Index, string Path, Dictionary<string, JsonElement> Body)
+    /// <summary>A request as it arrived; <c>Keys</c> are the body's JSON keys in the order sent.</summary>
+    private sealed record RecordedRequest(int Index, string Path, Dictionary<string, JsonElement> Body, IReadOnlyList<string> Keys)
     {
         public string? Str(string field) => Body.TryGetValue(field, out var value) ? value.GetString() : null;
     }
@@ -857,18 +1122,20 @@ public class RenewalTests
                     var stream = client.GetStream();
                     var (path, raw) = ReadRequest(stream);
                     var body = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+                    var keys = new List<string>();
                     using (var doc = JsonDocument.Parse(raw))
                     {
                         foreach (var property in doc.RootElement.EnumerateObject())
                         {
                             body[property.Name] = property.Value.Clone();
+                            keys.Add(property.Name);
                         }
                     }
 
                     RecordedRequest request;
                     lock (_requests)
                     {
-                        request = new RecordedRequest(_requests.Count, path, body);
+                        request = new RecordedRequest(_requests.Count, path, body, keys);
                         _requests.Add(request);
                     }
 

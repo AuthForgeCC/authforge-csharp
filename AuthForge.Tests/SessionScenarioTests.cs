@@ -47,6 +47,7 @@ public class SessionScenarioTests
                 "auto_renew_off_and_the_clocks",
                 "update_window",
                 "login_responses",
+                "no_app_secret",
             },
             ScenarioNames().Select(n => (string)n[0]));
     }
@@ -65,6 +66,9 @@ public class SessionScenarioTests
         var wall = clockStart.GetProperty("wall").GetDouble();
         var mono = clockStart.GetProperty("monotonic").GetDouble();
         var config = scenario.GetProperty("config");
+        // config.withoutAppSecret: the client is given no app secret (null here).
+        var withoutAppSecret = config.TryGetProperty("withoutAppSecret", out var withoutSecret)
+            && withoutSecret.ValueKind == JsonValueKind.True;
 
         using var server = new ScenarioServer(
             Convert.FromBase64String(root.GetProperty("signingSeed").GetString()!),
@@ -77,7 +81,7 @@ public class SessionScenarioTests
         AuthForgeClient? client = null;
         client = new AuthForgeClient(
             appId,
-            appSecret,
+            withoutAppSecret ? null : appSecret,
             root.GetProperty("publicKey").GetString()!,
             onlineHeartbeat: config.GetProperty("onlineHeartbeat").GetBoolean(),
             heartbeatInterval: config.GetProperty("heartbeatInterval").GetInt32(),
@@ -180,6 +184,7 @@ public class SessionScenarioTests
                                 break;
                         }
                     }
+                    // request.Body holds the raw JSON keys: a key sent empty or null is still there.
                     foreach (var absent in expected.GetProperty("absent").EnumerateArray())
                     {
                         Assert.False(request.Body.ContainsKey(absent.GetString()!), $"{at}: {absent.GetString()} must not be sent");
@@ -200,6 +205,14 @@ public class SessionScenarioTests
                     {
                         Assert.True(loginResult == false, $"{where}: login succeeded");
                         Assert.Equal(loginExpect.GetProperty("error").GetString(), client.LastFailure?.Code);
+                        if (loginExpect.TryGetProperty("message", out var loginMessage))
+                        {
+                            // The failure's text as the SDK reports it: the exception's message.
+                            var message = client.LastFailure?.Exception?.Message ?? string.Empty;
+                            Assert.True(
+                                message.Contains(loginMessage.GetString()!, StringComparison.Ordinal),
+                                $"{where}: login error message: {message}");
+                        }
                     }
                 }
 

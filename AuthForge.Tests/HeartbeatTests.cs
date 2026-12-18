@@ -592,6 +592,7 @@ public class HeartbeatTests
     [InlineData("malformed_request", false)]
     [InlineData("app_disabled", false)]
     [InlineData("invalid_app", false)]
+    [InlineData("app_secret_required", false)]
     [InlineData("signature_mismatch", false)]
     [InlineData("rate_limited", true)]
     [InlineData("system_error", true)]
@@ -634,7 +635,7 @@ public class HeartbeatTests
         Assert.Equal(
             new[]
             {
-                "app_disabled", "blocked", "expired", "hwid_mismatch", "invalid_app", "malformed_request",
+                "app_disabled", "app_secret_required", "blocked", "expired", "hwid_mismatch", "invalid_app", "malformed_request",
                 "offline_activation_disabled", "offline_activation_limit_reached", "offline_activation_requires_perpetual",
                 "offline_activation_requires_seats", "offline_file_rejected",
                 "revoked", "session_expired", "signature_mismatch",

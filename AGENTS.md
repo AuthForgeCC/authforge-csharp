@@ -7,9 +7,9 @@
 
 AuthForge is a license key validation service. Your app activates online: it sends a license key + hardware ID to `POST /auth/validate`, and the server checks revocation, expiry, HWID, and credits, then returns a cryptographically signed session. By default the app then runs through the grace period: it keeps running on that signed session (default 24h, server clamps to 1h through 7d), and with `AutoRenew` (on by default) the SDK refreshes the session with one check-in near its end and renews a lapsed one (`POST /auth/renew`, 1 credit), so a long-running app keeps its license without a new `Login()`. Optionally, enable online check-ins (periodic `POST /auth/heartbeat`) so a revocation, an expiry or a device reset ends the session within one interval (check-ins do not detect two copies on one device ID). When a check fails (revoked, expired, a renewal refused), the SDK ends the session and you handle it; it never exits the process unless `ExitOnFailure = true`.
 
-There is also a **separate** mode for machines that can never reach the internet: **offline license files (`.authforge`)**. The operator mints a signed file in the AuthForge cloud; `LoginFromFile()` verifies it locally with the app public key and the machine HWID, with zero network calls. Do not ship the App Secret in those builds (pass `""`). Only use it when the user explicitly asks for air-gapped / offline-file licensing. The default integration is always online `Login()` + grace period. To collect the HWID for a bound file, write an **activation request** (`.authforge-request`) with `CreateActivationRequest`. It is not a license, is not signed, and does not mint anything. Prefer it over printing the raw HWID.
+There is also a **separate** mode for machines that can never reach the internet: **offline license files (`.authforge`)**. The operator mints a signed file in the AuthForge cloud; `LoginFromFile()` verifies it locally with the app public key and the machine HWID, with zero network calls. Those builds never need the App Secret (pass `""`). Only use it when the user explicitly asks for air-gapped / offline-file licensing. The default integration is always online `Login()` + grace period. To collect the HWID for a bound file, write an **activation request** (`.authforge-request`) with `CreateActivationRequest`. It is not a license, is not signed, and does not mint anything. Prefer it over printing the raw HWID.
 
-A third mode, also **separate** from air-gapped files, is **self-serve offline activation** for one-time-purchase apps: `ActivateOffline(licenseKey, path)` makes one online call (`POST /auth/offline/activate`) that returns a lifetime `.authforge` file bound to this machine's HWID, verifies it locally, saves it and starts an offline session; later launches use `LoginFromFile(path)` with no network. Unlike air-gapped builds, this mode **needs the App Secret** in the build. The app must have self-serve offline activation enabled, and the license must be perpetual and seat-limited. Only use it when the user asks for "activate once, then run offline" licensing.
+A third mode, also **separate** from air-gapped files, is **self-serve offline activation** for one-time-purchase apps: `ActivateOffline(licenseKey, path)` makes one online call (`POST /auth/offline/activate`) that returns a lifetime `.authforge` file bound to this machine's HWID, verifies it locally, saves it and starts an offline session; later launches use `LoginFromFile(path)` with no network. Unlike air-gapped files it is an online call: it sends the App Secret when the client has one, and an app that requires its app secret refuses it without (`app_secret_required`). The app must have self-serve offline activation enabled, and the license must be perpetual and seat-limited. Only use it when the user asks for "activate once, then run offline" licensing.
 
 ## Installation
 
@@ -37,7 +37,7 @@ void OnFailure(string reason, Exception? exception)
 
 var client = new AuthForgeClient(
     appId: "YOUR_APP_ID",
-    appSecret: "YOUR_APP_SECRET",
+    appSecret: "YOUR_APP_SECRET", // pass null if the app does not require the app secret
     publicKey: "YOUR_PUBLIC_KEY", // required: base64 Ed25519 key from the dashboard
     onFailure: OnFailure
 );
@@ -72,7 +72,7 @@ This activates once online and then runs through the grace period; with `AutoRen
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
 | `appId` | `string` | yes | n/a | Application ID |
-| `appSecret` | `string` | for online APIs | n/a | Application secret. Required for `Login` / `ValidateLicense` / `SelfBan` / `ActivateOffline`. Pass `""` for `LoginFromFile` only; do not ship it in air-gapped binaries. |
+| `appSecret` | `string?` | no (pass `null`) | n/a | Application secret (2nd positional arg; it has no default, so pass `null` or `""` for none). Needed only while the app requires it (dashboard: the app's Settings, General, "App secret requirement"); such an app answers a request without it `app_secret_required`. Pass `null` or `""` for an app that does not require it: the client then sends no secret on `Login` / `ValidateLicense` / renewal / `SelfBan` / `ActivateOffline`, and the build contains nothing secret. Also pass `null` or `""` for `LoginFromFile`-only builds. |
 | `publicKey` | `string` / `IEnumerable<string>` | yes | n/a | Base64 Ed25519 public key from the dashboard (3rd positional arg; no default, so it must be supplied or the call won't compile). The string overload accepts a comma-separated trust list; an `IEnumerable<string>` overload takes a rotation set. The SDK trusts a signature matching **any** key |
 | `onlineHeartbeat` | `bool` | no | `false` | `false`: after activation, run through the grace period locally (no network until the session nears its end, see `AutoRenew`). `true`: periodic online check-ins via `/auth/heartbeat`: a revocation, expiry or device reset ends the session at the next check-in (they do not detect two copies on one device ID) |
 | `heartbeatInterval` | `int` | no | `900` | Seconds between background checks (minimum `10`; with online check-ins, revocations apply on the next check-in). Half the session TTL or more prints a warning at construction |
@@ -120,7 +120,7 @@ new AuthForgeClient(appId, appSecret, publicKey, onlineHeartbeat: true);
 | `ValidateLicense(string licenseKey)` | `ValidateLicenseResult` | Same validate + signatures as `Login`; no session persistence or background thread; **never** calls `onFailure` or `Environment.Exit` |
 | `SelfBan(...)` | `Dictionary<string, object?>` | Requests `/auth/selfban` to blacklist the HWID (the IP only with `blacklistIp: true`; default `false`, as on the server) and optionally revoke. Failures throw (server rejection -> `ArgumentException(<server error code>)`; network -> `AuthForgeException` `network_error` / `timeout`); **never** calls `onFailure` or `Environment.Exit` |
 | `LoginFromFile(string pathOrText)` | `bool` | Offline mode: verifies a `.authforge` file locally (no network), authenticates the client, never starts the background thread. Failures -> `onFailure("offline_login_failed", ex)` + `false`; never `Environment.Exit` |
-| `ActivateOffline(string licenseKey, string? path = null)` | `bool` | Self-serve offline activation: one online call returns a lifetime HWID-bound `.authforge` file; verified locally before anything is written, saved atomically to `path` (optional, parent dirs created), then an offline session exactly as after `LoginFromFile`. Requires the App Secret (`ArgumentException` without it). Failures throw `AuthForgeException`; never calls `onFailure` or `Environment.Exit`; a failure authenticates nothing and leaves an existing session as it was |
+| `ActivateOffline(string licenseKey, string? path = null)` | `bool` | Self-serve offline activation: one online call returns a lifetime HWID-bound `.authforge` file; verified locally before anything is written, saved atomically to `path` (optional, parent dirs created), then an offline session exactly as after `LoginFromFile`. Failures throw `AuthForgeException`; never calls `onFailure` or `Environment.Exit`; a failure authenticates nothing and leaves an existing session as it was |
 | `VerifyLicenseFile(string pathOrText, DateTimeOffset? now = null)` | `VerifyLicenseFileResult` | Same offline checks without changing client state |
 | `GetOfflineLicense()` | `OfflineLicense?` | `Jti`, `ExpiresAt`, `HwidPolicy`, … of the offline file in use |
 | `GetSessionKind()` | `SessionKind?` | `SessionKind.Online`, `SessionKind.Offline`, or `null` when logged out |
@@ -135,7 +135,7 @@ new AuthForgeClient(appId, appSecret, publicKey, onlineHeartbeat: true);
 
 ## Error codes the server can return
 
-Full set: invalid_app, invalid_key, expired, revoked, hwid_mismatch, no_credits, app_burn_cap_reached, blocked, rate_limited, replay_detected, app_disabled, session_expired, revoke_requires_session, bad_request, malformed_request, demo_quota_exceeded, server_error, system_error. `/auth/offline/activate` (`ActivateOffline`) adds offline_activation_disabled, offline_activation_requires_perpetual, offline_activation_requires_seats, offline_activation_limit_reached. Unknown lowercase snake_case codes are passed through unchanged (e.g. in `ValidateLicenseResult.ErrorCode`).
+Full set: invalid_app, app_secret_required, invalid_key, expired, revoked, hwid_mismatch, no_credits, app_burn_cap_reached, blocked, rate_limited, replay_detected, app_disabled, session_expired, revoke_requires_session, bad_request, malformed_request, demo_quota_exceeded, server_error, system_error. `/auth/offline/activate` (`ActivateOffline`) adds offline_activation_disabled, offline_activation_requires_perpetual, offline_activation_requires_seats, offline_activation_limit_reached. Unknown lowercase snake_case codes are passed through unchanged (e.g. in `ValidateLicenseResult.ErrorCode`).
 
 Notes:
 - `ActivateOffline` codes (all fatal): `offline_activation_disabled` (app has not opted in), `offline_activation_requires_perpetual` (license has an expiry), `offline_activation_requires_seats` (shared / unlimited-seat key), `offline_activation_limit_reached` (every machine slot used; HWID resets do not free them, so tell the buyer to contact the vendor). From this endpoint `hwid_mismatch` means "no free seat". SDK codes: `offline_file_rejected` (fatal; the returned file failed local verification, the verifier's reason is in `ex.Message`, nothing was written), `file_write_failed` (transient; could not save to `path`, the machine is activated and calling again is free), `unexpected_response` (transient; e.g. a success body without `file`).
@@ -144,14 +144,15 @@ Notes:
 - `session_expired` from the background thread means the session's lifetime is over and (with `AutoRenew`) a renewal could not be made; call `Login` again to re-activate.
 - Retries: only `rate_limited` (or HTTP 429 with no error code) is retried, after 2s then 5s. `no_credits`, `app_burn_cap_reached` and `demo_quota_exceeded` (also HTTP 429) fail immediately. A request that got no HTTP response (refused, reset, closed, timeout) is retried once after 2s; any other HTTP response is final. Every attempt carries a fresh nonce.
 - `rate_limited` messages: when the server explains the limit, the exception's message is, for example, `rate_limited: this license was checked more than 20 times in the last minute; retry in 37 seconds` (an older server: the bare `rate_limited`). The code stays exactly `rate_limited` in `AuthForgeException.Code`, `LastFailure.Code` and `ValidateLicenseResult.ErrorCode`: branch on the code, never on `ex.Message`, and show the message. For the `ArgumentException` from `Login()` / `SelfBan()` the code is the part of the message before the first `:`. The text comes from the server's unsigned answer and is for display only: the SDK does not wait on it (the retries stay 2s then 5s), and an app should not either.
+- `app_secret_required` (HTTP 401): the app requires its app secret and the request carried none. It is definitive and never retried, and a renewal answered with it ends the session. The exception's message is `app_secret_required: this app requires its app secret and the request sent none. Give the client the app secret, or stop requiring it in the AuthForge dashboard: the app's Settings, General, App secret requirement`. The code stays exactly `app_secret_required` in `AuthForgeException.Code`, `LastFailure.Code` and `ValidateLicenseResult.ErrorCode`: branch on the code, never on `ex.Message`. For the `ArgumentException` from `Login()` / `SelfBan()` the code is the part of the message before the first `:`.
 
 ## Failure Handling
 
-Background check failures call `onFailure("heartbeat_failed", ex)` with `ex` an `AuthForgeException` (`Code`, `IsTransient`, `IsFatal`). For server codes `ex.Message == ex.Code`, except that a `rate_limited` message can add the server's explanation (`rate_limited: ...`); network failures keep the `url_error: ...` message. `AuthForgeClient.IsTransientError(code)` and `AuthForgeClient.DefinitiveErrorCodes` expose the same classification.
+Background check failures call `onFailure("heartbeat_failed", ex)` with `ex` an `AuthForgeException` (`Code`, `IsTransient`, `IsFatal`). For server codes `ex.Message == ex.Code`, except that a `rate_limited` message can add the server's explanation (`rate_limited: ...`) and an `app_secret_required` message adds what to change (`app_secret_required: ...`); network failures keep the `url_error: ...` message. `AuthForgeClient.IsTransientError(code)` and `AuthForgeClient.DefinitiveErrorCodes` expose the same classification.
 
 | Kind | Codes | SDK behavior |
 |---|---|---|
-| Fatal | `revoked`, `expired`, `hwid_mismatch`, `blocked`, `session_expired`, `malformed_request`, `app_disabled`, `invalid_app`, `signature_mismatch` | Clears the session (as `Logout()`) and stops background checks before `onFailure`; `IsAuthenticated()` is `false`. With `AutoRenew` a `session_expired` check-in answer is renewed first |
+| Fatal | `revoked`, `expired`, `hwid_mismatch`, `blocked`, `session_expired`, `malformed_request`, `app_disabled`, `invalid_app`, `app_secret_required`, `signature_mismatch` | Clears the session (as `Logout()`) and stops background checks before `onFailure`; `IsAuthenticated()` is `false`. With `AutoRenew` a `session_expired` check-in answer is renewed first |
 | Transient | everything else: `network_error`, `timeout`, `rate_limited`, `system_error`, `server_error`, `no_credits`, `demo_quota_exceeded`, `app_burn_cap_reached`, `bad_request`, `invalid_key`, `http_error_<status>`, `unexpected_response`, unknown codes | Keeps the session and checks in again next interval; once the session's lifetime is over it renews (`AutoRenew`), and becomes fatal `session_expired` only if that fails |
 
 - `hwid_mismatch` on a check-in: this HWID is no longer bound to the license (for example after an HWID reset in the dashboard).
@@ -211,11 +212,12 @@ Offline file error codes (in check order): `bad_armor`, `bad_signature`, `unsupp
 
 ### Self-serve offline activation (activate once, then offline; only when asked)
 
-Not the air-gapped flow above: this build ships the App Secret and makes one online call per machine. Try the file first; activate only when there is no file or it does not verify (new or changed hardware).
+Not the air-gapped flow above: this build makes one online call per machine (and ships the App Secret only if the app requires it). Try the file first; activate only when there is no file or it does not verify (new or changed hardware).
 
 ```csharp
 var licensePath = Path.Combine(
     Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MyApp", "license.authforge");
+// appSecret: pass null if the app does not require the app secret
 var client = new AuthForgeClient(appId: "YOUR_APP_ID", appSecret: "YOUR_APP_SECRET", publicKey: "YOUR_PUBLIC_KEY");
 
 if (!(File.Exists(licensePath) && client.LoginFromFile(licensePath)))
@@ -280,8 +282,10 @@ onFailure: (reason, ex) =>
 
 ## Do NOT
 
-- Do not hardcode the app secret as a plain string literal in source: use environment variables or encrypted config
-- Do not embed the App Secret in air-gapped / `LoginFromFile()` builds: pass `""`; verification only needs app id + public key. (Self-serve `ActivateOffline()` builds are the exception: that call is online and needs the secret.)
+- Do not add the app secret to a build whose app does not require it: pass `null` as `appSecret`; the app ID and the public key are not secrets, and the build then contains nothing secret. Ask the user whether their app requires the app secret (dashboard: the app's Settings, General, "App secret requirement") instead of guessing
+- Do not hardcode the app secret as a plain string literal in source when the app does require it: use environment variables or encrypted config
+- Do not treat `app_secret_required` as a network blip or retry it: it is definitive: the app requires its app secret and the client has none; pass `appSecret`, or the app owner stops requiring it in the dashboard
+- Do not embed the App Secret in air-gapped / `LoginFromFile()` builds: pass `""`; verification only needs app id + public key
 - Do not call `ActivateOffline()` on every launch: call `LoginFromFile(path)` first and activate only when there is no file or it fails
 - Do not treat `ActivateOffline()`'s `hwid_mismatch` as a bad file: from that endpoint it means "no free seat"; a file that fails local checks is `offline_file_rejected`
 - Do not assume the SDK exits the process when the license is lost: it does not (unless `ExitOnFailure = true`). Check `Login()`'s result and `IsAuthenticated()`, or react in `onFailure`

@@ -45,6 +45,7 @@ namespace AuthForge
         private readonly HashSet<string> _knownServerErrors = new HashSet<string>(StringComparer.Ordinal)
         {
             "invalid_app",
+            "app_secret_required",
             "invalid_key",
             "expired",
             "revoked",
@@ -79,6 +80,7 @@ namespace AuthForge
             "malformed_request",
             "app_disabled",
             "invalid_app",
+            "app_secret_required",
             "signature_mismatch",
             "offline_activation_disabled",
             "offline_activation_requires_perpetual",
@@ -141,11 +143,13 @@ namespace AuthForge
 
         public string AppId { get; }
         /// <summary>
-        /// Application secret. Required for online APIs
-        /// (<see cref="Login"/>, <see cref="ValidateLicense"/>, <see cref="SelfBan"/>,
-        /// <see cref="ActivateOffline"/>).
-        /// May be empty for offline-only clients (<see cref="LoginFromFile"/>);
-        /// air-gapped builds should not ship the secret.
+        /// Application secret; empty when the client was given none. Optional: it is needed
+        /// only while the app requires its app secret (the app's Settings, General,
+        /// "App secret requirement" in the dashboard); such an app answers a request without
+        /// it <c>app_secret_required</c>. A client without one sends no secret on
+        /// <see cref="Login"/>, <see cref="ValidateLicense"/>, a renewal, <see cref="SelfBan"/>
+        /// and <see cref="ActivateOffline"/>, and the build then contains nothing secret.
+        /// When set, it is sent as before.
         /// </summary>
         public string AppSecret { get; }
         public string PublicKey { get; }
@@ -365,8 +369,11 @@ namespace AuthForge
         /// the app then runs through the grace period (the session TTL)
         /// without contacting AuthForge. Set <paramref name="onlineHeartbeat"/>
         /// to <c>true</c> to enable online check-ins via <c>/auth/heartbeat</c>.
-        /// <paramref name="appSecret"/> may be empty for offline-only clients
-        /// (<see cref="LoginFromFile"/>); air-gapped builds should not ship it.
+        /// <paramref name="appSecret"/> is optional: pass <c>null</c> or <c>""</c> for an app
+        /// that does not require its app secret (the app's Settings, General,
+        /// "App secret requirement" in the dashboard) and for offline-only clients
+        /// (<see cref="LoginFromFile"/>); the client then sends no secret. An app that
+        /// requires it answers such a request <c>app_secret_required</c>.
         /// </summary>
         public AuthForgeClient(
             string appId,
@@ -385,8 +392,10 @@ namespace AuthForge
                 throw new ArgumentException("app_id must be a non-empty string", nameof(appId));
             }
 
-            // Empty/null is valid for offline-only clients (LoginFromFile).
-            // Online APIs (Login, ValidateLicense, SelfBan) still require a secret.
+            // Optional. Empty/null: the client sends no app secret. That is right for an app
+            // that does not require it (the app's setting in the dashboard) and for
+            // offline-only clients (LoginFromFile). An app that requires it answers such a
+            // request app_secret_required.
             AppSecret = appSecret ?? string.Empty;
             var keyList = (publicKeys ?? Array.Empty<string>())
                 .Where(k => !string.IsNullOrWhiteSpace(k))
@@ -527,14 +536,22 @@ namespace AuthForge
                 : new[] { publicKey };
         }
 
-        private void RequireAppSecret()
+        /// <summary>
+        /// Starts the body of a request that can carry the app secret: <c>appId</c>, then
+        /// <c>appSecret</c> when the client has one. Without a secret the field is left out
+        /// entirely (never sent empty or <c>null</c>).
+        /// </summary>
+        private Dictionary<string, object?> BodyWithAppSecret()
         {
-            if (string.IsNullOrEmpty(AppSecret))
+            var body = new Dictionary<string, object?>
             {
-                throw new ArgumentException(
-                    "app_secret is required for online APIs; omit it only when using LoginFromFile",
-                    nameof(AppSecret));
+                ["appId"] = AppId,
+            };
+            if (!string.IsNullOrEmpty(AppSecret))
+            {
+                body["appSecret"] = AppSecret;
             }
+            return body;
         }
 
         public bool Login(string licenseKey)
@@ -543,7 +560,6 @@ namespace AuthForge
             {
                 throw new ArgumentException("license_key must be a non-empty string", nameof(licenseKey));
             }
-            RequireAppSecret();
 
             lock (_lock)
             {
@@ -579,18 +595,13 @@ namespace AuthForge
             {
                 throw new ArgumentException("license_key must be a non-empty string", nameof(licenseKey));
             }
-            RequireAppSecret();
 
             try
             {
-                var body = new Dictionary<string, object?>
-                {
-                    ["appId"] = AppId,
-                    ["appSecret"] = AppSecret,
-                    ["licenseKey"] = licenseKey,
-                    ["hwid"] = _hwid,
-                    ["nonce"] = GenerateNonce(),
-                };
+                var body = BodyWithAppSecret();
+                body["licenseKey"] = licenseKey;
+                body["hwid"] = _hwid;
+                body["nonce"] = GenerateNonce();
                 if (TtlSeconds.HasValue)
                 {
                     body["ttlSeconds"] = TtlSeconds.Value;
@@ -628,10 +639,11 @@ namespace AuthForge
                 return new ValidateLicenseResult
                 {
                     Valid = false,
-                    // An explained rate limit keeps the bare code here; the explanation is in Error.Message.
+                    // An explained rate limit and a missing app secret keep the bare code here; the
+                    // explanation, or what to change, is in Error.Message.
                     ErrorCode = ex.Message.StartsWith(RateLimitExplanationPrefix, StringComparison.Ordinal)
                         ? RateLimitedCode
-                        : ex.Message,
+                        : ex.Message == AppSecretRequiredMessage ? AppSecretRequiredCode : ex.Message,
                     Error = ex,
                 };
             }
@@ -703,20 +715,15 @@ namespace AuthForge
             {
                 throw new ArgumentException("missing_license_key");
             }
-            RequireAppSecret();
 
-            var preSessionBody = new Dictionary<string, object?>
-            {
-                ["appId"] = AppId,
-                ["appSecret"] = AppSecret,
-                ["licenseKey"] = resolvedLicenseKey,
-                ["hwid"] = hwid,
-                ["nonce"] = GenerateNonce(),
-                // Pre-session self-ban cannot revoke licenses.
-                ["revokeLicense"] = false,
-                ["blacklistHwid"] = blacklistHwid,
-                ["blacklistIp"] = blacklistIp,
-            };
+            var preSessionBody = BodyWithAppSecret();
+            preSessionBody["licenseKey"] = resolvedLicenseKey;
+            preSessionBody["hwid"] = hwid;
+            preSessionBody["nonce"] = GenerateNonce();
+            // Pre-session self-ban cannot revoke licenses.
+            preSessionBody["revokeLicense"] = false;
+            preSessionBody["blacklistHwid"] = blacklistHwid;
+            preSessionBody["blacklistIp"] = blacklistIp;
             var preSessionResponse = PostJson("/auth/selfban", preSessionBody);
             preSessionResponse.TryGetValue("status", out var preSessionStatus);
             if (!IsSuccessStatus(preSessionStatus))
@@ -962,19 +969,15 @@ namespace AuthForge
             AuthForgeException error;
             try
             {
-                if (string.IsNullOrEmpty(licenseKey) || string.IsNullOrEmpty(AppSecret))
+                if (string.IsNullOrEmpty(licenseKey))
                 {
                     throw new AuthForgeException("missing_license_key", "missing_license_key: nothing to renew the session with");
                 }
 
-                var body = new Dictionary<string, object?>
-                {
-                    ["appId"] = AppId,
-                    ["appSecret"] = AppSecret,
-                    ["licenseKey"] = licenseKey,
-                    ["hwid"] = _hwid,
-                    ["nonce"] = GenerateNonce(),
-                };
+                var body = BodyWithAppSecret();
+                body["licenseKey"] = licenseKey;
+                body["hwid"] = _hwid;
+                body["nonce"] = GenerateNonce();
                 if (TtlSeconds.HasValue)
                 {
                     body["ttlSeconds"] = TtlSeconds.Value;
@@ -1172,14 +1175,10 @@ namespace AuthForge
 
         private void ValidateAndStore(string licenseKey)
         {
-            var body = new Dictionary<string, object?>
-            {
-                ["appId"] = AppId,
-                ["appSecret"] = AppSecret,
-                ["licenseKey"] = licenseKey,
-                ["hwid"] = _hwid,
-                ["nonce"] = GenerateNonce(),
-            };
+            var body = BodyWithAppSecret();
+            body["licenseKey"] = licenseKey;
+            body["hwid"] = _hwid;
+            body["nonce"] = GenerateNonce();
             if (TtlSeconds.HasValue)
             {
                 body["ttlSeconds"] = TtlSeconds.Value;
@@ -2310,15 +2309,31 @@ namespace AuthForge
 
         private const string RateLimitedCode = "rate_limited";
         private const string RateLimitExplanationPrefix = RateLimitedCode + ": ";
+        private const string AppSecretRequiredCode = "app_secret_required";
 
         /// <summary>
-        /// The message of a failed response: its error code, and for <c>rate_limited</c> the
-        /// explanation from <see cref="RateLimitMessage"/>.
+        /// The message of an <c>app_secret_required</c> failure: the app requires its app
+        /// secret and this client sent none. Final until the client is given the secret or
+        /// the app's setting is changed, so the message names both.
+        /// </summary>
+        internal const string AppSecretRequiredMessage =
+            AppSecretRequiredCode + ": this app requires its app secret and the request sent none. Give the client the app "
+            + "secret, or stop requiring it in the AuthForge dashboard: the app's Settings, General, App secret requirement";
+
+        /// <summary>
+        /// The message of a failed response: its error code, for <c>rate_limited</c> the
+        /// explanation from <see cref="RateLimitMessage"/>, and for
+        /// <c>app_secret_required</c> the code followed by what to change
+        /// (<see cref="AppSecretRequiredMessage"/>).
         /// </summary>
         private string ServerErrorMessage(Dictionary<string, JsonElement> responseObj)
         {
             var code = ExtractServerError(responseObj);
-            return code == RateLimitedCode ? RateLimitMessage(responseObj) : code;
+            if (code == RateLimitedCode)
+            {
+                return RateLimitMessage(responseObj);
+            }
+            return code == AppSecretRequiredCode ? AppSecretRequiredMessage : code;
         }
 
         /// <summary>

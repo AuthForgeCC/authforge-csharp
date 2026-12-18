@@ -13,8 +13,9 @@ namespace AuthForge
     /// file with <see cref="LoginFromFile"/> and no network.
     ///
     /// This is separate from air-gapped offline files (minted by the operator,
-    /// no App Secret on the machine): activation is an online call and needs
-    /// the App Secret.
+    /// no network call at all): activation is an online call. It sends the
+    /// App Secret when the client has one; an app that requires its app secret
+    /// refuses a call without it (<c>app_secret_required</c>).
     /// </summary>
     public sealed partial class AuthForgeClient
     {
@@ -45,7 +46,8 @@ namespace AuthForge
         /// Failures throw <see cref="AuthForgeException"/> with the server code
         /// (<c>offline_activation_disabled</c>, <c>offline_activation_requires_perpetual</c>,
         /// <c>offline_activation_requires_seats</c>, <c>offline_activation_limit_reached</c>,
-        /// <c>hwid_mismatch</c> (no free seat), <c>invalid_key</c>, <c>revoked</c>, ...)
+        /// <c>hwid_mismatch</c> (no free seat), <c>invalid_key</c>, <c>revoked</c>,
+        /// <c>app_secret_required</c>, ...)
         /// or an SDK code (<c>offline_file_rejected</c>, <c>file_write_failed</c>,
         /// <c>unexpected_response</c>, <c>network_error</c>, <c>timeout</c>, ...).
         /// On failure nothing is written to <paramref name="path"/>, the client is
@@ -55,7 +57,7 @@ namespace AuthForge
         /// <param name="licenseKey">The license key the buyer entered.</param>
         /// <param name="path">Where to save the <c>.authforge</c> file; <c>null</c> to skip writing.</param>
         /// <returns><c>true</c> on success.</returns>
-        /// <exception cref="ArgumentException"><paramref name="licenseKey"/> is empty, or the client has no App Secret.</exception>
+        /// <exception cref="ArgumentException"><paramref name="licenseKey"/> is empty.</exception>
         /// <exception cref="AuthForgeException">The activation was refused or failed.</exception>
         public bool ActivateOffline(string licenseKey, string? path = null)
         {
@@ -63,7 +65,6 @@ namespace AuthForge
             {
                 throw new ArgumentException("license_key must be a non-empty string", nameof(licenseKey));
             }
-            RequireAppSecret();
 
             try
             {
@@ -87,14 +88,10 @@ namespace AuthForge
 
         private (string File, VerifyLicenseFileResult Verified) RequestOfflineActivation(string licenseKey, out bool replay)
         {
-            var body = new Dictionary<string, object?>
-            {
-                ["appId"] = AppId,
-                ["appSecret"] = AppSecret,
-                ["licenseKey"] = licenseKey,
-                ["hwid"] = _hwid,
-                ["nonce"] = GenerateNonce(),
-            };
+            var body = BodyWithAppSecret();
+            body["licenseKey"] = licenseKey;
+            body["hwid"] = _hwid;
+            body["nonce"] = GenerateNonce();
 
             Dictionary<string, JsonElement> responseObj;
             try

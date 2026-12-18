@@ -141,22 +141,69 @@ public class OfflineActivationTests
     }
 
     [Fact]
-    public void Missing_App_Secret_Fails_Fast_Without_Request()
+    public void Missing_App_Secret_Sends_The_Request_Without_The_Field()
     {
-        using var server = ScriptedServer.Respond((201, VectorCase("activated_new_machine").GetProperty("response").GetProperty("body").GetRawText()));
+        var vector = VectorCase("activated_new_machine");
+        using var server = ScriptedServer.Respond((201, vector.GetProperty("response").GetProperty("body").GetRawText()));
         using var temp = new TempDir();
         var path = Path.Combine(temp.Path, "license.authforge");
         foreach (var secret in new[] { "", null })
         {
             var harness = new Harness(server.BaseUrl, appSecret: secret);
-            var ex = Assert.Throws<ArgumentException>(() => harness.Client.ActivateOffline(Cfg("licenseKey"), path));
-            Assert.Contains("app_secret is required", ex.Message);
-            Assert.False(harness.Client.IsAuthenticated());
+            Assert.True(harness.Client.ActivateOffline(Cfg("licenseKey"), path));
+            Assert.True(harness.Client.IsAuthenticated());
+            Assert.Equal(SessionKind.Offline, harness.Client.GetSessionKind());
             Assert.Empty(harness.Failures);
             Assert.Empty(harness.Exits);
+            Assert.Empty(harness.Sleeps);
         }
-        Assert.Equal(0, server.RequestCount);
-        Assert.False(File.Exists(path));
+
+        var requests = server.Requests;
+        Assert.Equal(2, requests.Count);
+        foreach (var request in requests)
+        {
+            Assert.Equal("/auth/offline/activate", request.Path);
+            // The raw JSON keys: the field is left out, not sent empty or null.
+            Assert.Equal(
+                ExpectedBodyFields.Where(f => f != "appSecret").OrderBy(f => f, StringComparer.Ordinal),
+                request.Body.Keys.OrderBy(k => k, StringComparer.Ordinal));
+            Assert.Equal(Cfg("appId"), request.Body["appId"].GetString());
+            Assert.Equal(Cfg("licenseKey"), request.Body["licenseKey"].GetString());
+            Assert.Equal(Cfg("hwid"), request.Body["hwid"].GetString());
+            Assert.Matches(NonceRegex, request.Body["nonce"].GetString()!);
+        }
+        Assert.Equal(
+            new UTF8Encoding(false).GetBytes(vector.GetProperty("expect").GetProperty("fileWritten").GetString()!),
+            File.ReadAllBytes(path));
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData(null)]
+    public void App_Secret_Required_Throws_The_Code_And_What_To_Change(string? secret)
+    {
+        using var server = ScriptedServer.Respond((401, "{\"status\":\"failed\",\"error\":\"app_secret_required\"}"));
+        using var temp = new TempDir();
+        var path = Path.Combine(temp.Path, "license.authforge");
+        var harness = new Harness(server.BaseUrl, appSecret: secret);
+
+        var ex = Assert.Throws<AuthForgeException>(() => harness.Client.ActivateOffline(Cfg("licenseKey"), path));
+
+        Assert.Equal("app_secret_required", ex.Code);
+        Assert.Equal(
+            "app_secret_required: this app requires its app secret and the request sent none. Give the client the app "
+            + "secret, or stop requiring it in the AuthForge dashboard: the app's Settings, General, App secret requirement",
+            ex.Message);
+        Assert.True(ex.IsFatal);
+        // A definitive answer is not retried.
+        Assert.Equal(1, server.RequestCount);
+        Assert.Empty(harness.Sleeps);
+        Assert.False(server.Requests[0].Body.ContainsKey("appSecret"));
+        Assert.Empty(harness.Failures);
+        Assert.Empty(harness.Exits);
+        Assert.False(harness.Client.IsAuthenticated());
+        Assert.Null(harness.Client.LastOfflineActivationReplay);
+        Assert.Empty(Directory.GetFileSystemEntries(temp.Path));
     }
 
     [Fact]
@@ -167,7 +214,7 @@ public class OfflineActivationTests
         var ex = Assert.Throws<ArgumentException>(() => harness.Client.ActivateOffline("", null));
         Assert.Equal("licenseKey", ex.ParamName);
 
-        // The license key is checked before the app secret.
+        // A client without an app secret is checked the same way.
         var noSecret = new Harness(server.BaseUrl, appSecret: "");
         ex = Assert.Throws<ArgumentException>(() => noSecret.Client.ActivateOffline("", null));
         Assert.Equal("licenseKey", ex.ParamName);

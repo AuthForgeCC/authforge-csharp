@@ -37,7 +37,7 @@ void OnFailure(string reason, Exception? exception)
 
 var client = new AuthForgeClient(
     appId: "YOUR_APP_ID",
-    appSecret: "YOUR_APP_SECRET", // pass null if the app does not require the app secret
+    appSecret: null, // or the app secret, if the app requires it
     publicKey: "YOUR_PUBLIC_KEY", // required: base64 Ed25519 key from the dashboard
     onFailure: OnFailure
 );
@@ -217,8 +217,8 @@ Not the air-gapped flow above: this build makes one online call per machine (and
 ```csharp
 var licensePath = Path.Combine(
     Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MyApp", "license.authforge");
-// appSecret: pass null if the app does not require the app secret
-var client = new AuthForgeClient(appId: "YOUR_APP_ID", appSecret: "YOUR_APP_SECRET", publicKey: "YOUR_PUBLIC_KEY");
+// appSecret: null, or the app secret, if the app requires it
+var client = new AuthForgeClient(appId: "YOUR_APP_ID", appSecret: null, publicKey: "YOUR_PUBLIC_KEY");
 
 if (!(File.Exists(licensePath) && client.LoginFromFile(licensePath)))
 {
@@ -282,7 +282,7 @@ onFailure: (reason, ex) =>
 
 ## Do NOT
 
-- Do not add the app secret to a build whose app does not require it: pass `null` as `appSecret`; the app ID and the public key are not secrets, and the build then contains nothing secret. Ask the user whether their app requires the app secret (dashboard: the app's Settings, General, "App secret requirement") instead of guessing
+- Do not add the app secret to a build whose app does not require it: pass `null` as `appSecret`; the app ID and the public key are not secrets, and the build then contains nothing secret. Ask the user whether their app requires the app secret (a new app does not; dashboard: the app's Settings, General, "App secret requirement") instead of guessing
 - Do not hardcode the app secret as a plain string literal in source when the app does require it: use environment variables or encrypted config
 - Do not treat `app_secret_required` as a network blip or retry it: it is definitive: the app requires its app secret and the client has none; pass `appSecret`, or the app owner stops requiring it in the dashboard
 - Do not embed the App Secret in air-gapped / `LoginFromFile()` builds: pass `""`; verification only needs app id + public key

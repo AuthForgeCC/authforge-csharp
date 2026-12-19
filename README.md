@@ -50,7 +50,7 @@ using AuthForge;
 
 var client = new AuthForgeClient(
     appId: "YOUR_APP_ID",          // from your AuthForge dashboard
-    appSecret: "YOUR_APP_SECRET",  // pass null if your app does not require the app secret
+    appSecret: null,               // or your app secret, if your app requires it
     publicKey: "YOUR_PUBLIC_KEY"   // base64 Ed25519 public key from dashboard
 );
 
@@ -219,8 +219,8 @@ new AuthForgeClient(appId, appSecret, publicKey, onlineHeartbeat: true);
 
 Each app has a setting in the AuthForge dashboard, under the app's Settings, General, "App secret requirement":
 
-- **The app requires its app secret** (every app until its owner changes the setting): pass `appSecret`. A request without it is answered `app_secret_required`.
-- **The app does not require it**: pass `null` (or `""`) as `appSecret`. The client then sends no secret on `Login()`, `ValidateLicense()`, a renewal, `SelfBan()` and `ActivateOffline()`, and the build contains nothing secret: the app ID and the public key are not secrets. The server admits a request once its license key is found to be one of the app's, and the SDK checks every answer with the public key as before.
+- **The app requires its app secret** (an app created while new apps still required it, until its owner changes the setting; or an app whose owner chose to require it): pass `appSecret`. A request without it is answered `app_secret_required`.
+- **The app does not require it** (every new app): pass `null` (or `""`) as `appSecret`. The client then sends no secret on `Login()`, `ValidateLicense()`, a renewal, `SelfBan()` and `ActivateOffline()`, and the build contains nothing secret: the app ID and the public key are not secrets. The server admits a request once its license key is found to be one of the app's, and the SDK checks every answer with the public key as before.
 
 ```csharp
 var client = new AuthForgeClient(
@@ -257,7 +257,7 @@ var licensePath = Path.Combine(
 
 var client = new AuthForgeClient(
     appId: "YOUR_APP_ID",
-    appSecret: "YOUR_APP_SECRET", // pass null if your app does not require the app secret
+    appSecret: null, // or your app secret, if your app requires it
     publicKey: "YOUR_PUBLIC_KEY");
 
 if (!(File.Exists(licensePath) && client.LoginFromFile(licensePath)))

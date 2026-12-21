@@ -71,6 +71,9 @@ namespace AuthForge
             "offline_file_rejected",
         };
         private static readonly Regex ServerErrorCodeRegex = new Regex("^[a-z][a-z0-9_]{0,63}$", RegexOptions.CultureInvariant);
+        // The same for the SDK's own checks of an answer, some of which name a field in its
+        // spelling (missing_sessionToken).
+        private static readonly Regex ResultCodeRegex = new Regex("^[a-z][A-Za-z0-9_]{0,63}\\z", RegexOptions.CultureInvariant);
         private static readonly string[] DefinitiveErrorCodeList =
         {
             "revoked",
@@ -693,14 +696,27 @@ namespace AuthForge
                 return new ValidateLicenseResult
                 {
                     Valid = false,
-                    // An explained rate limit and a missing app secret keep the bare code here; the
-                    // explanation, or what to change, is in Error.Message.
-                    ErrorCode = ex.Message.StartsWith(RateLimitExplanationPrefix, StringComparison.Ordinal)
-                        ? RateLimitedCode
-                        : ex.Message == AppSecretRequiredMessage ? AppSecretRequiredCode : ex.Message,
+                    ErrorCode = ResultCode(ex),
                     Error = ex,
                 };
             }
+        }
+
+        /// <summary>
+        /// The <see cref="ValidateLicenseResult.ErrorCode"/> of a failure: an
+        /// <see cref="AuthForgeException"/>'s own code. Any other exception carries the code as its
+        /// message, alone (<c>revoked</c>, <c>nonce_mismatch</c>) or followed by an explanation
+        /// (<c>rate_limited: ...</c>); a message that does not start with a code is
+        /// <c>unknown_error</c>. The whole text stays in <see cref="ValidateLicenseResult.Error"/>.
+        /// </summary>
+        private static string ResultCode(Exception ex)
+        {
+            if (ex is AuthForgeException failure)
+            {
+                return failure.Code;
+            }
+            var code = ex.Message.Split(':')[0];
+            return ResultCodeRegex.IsMatch(code) ? code : "unknown_error";
         }
 
         /// <summary>
@@ -3039,7 +3055,15 @@ namespace AuthForge
     public sealed class ValidateLicenseResult
     {
         public bool Valid { get; set; }
+        /// <summary>
+        /// The code when <see cref="Valid"/> is <c>false</c>: the server's (<c>revoked</c>, ...) or the
+        /// SDK's (<c>network_error</c>, <c>timeout</c>, <c>nonce_mismatch</c>, ...), never a sentence.
+        /// </summary>
         public string? ErrorCode { get; set; }
+        /// <summary>
+        /// The exception behind <see cref="ErrorCode"/>. Its message can say more than the code, for
+        /// example what the connection reported after a network failure (<c>url_error: ...</c>).
+        /// </summary>
         public Exception? Error { get; set; }
         public string? SessionToken { get; set; }
         public long? ExpiresIn { get; set; }

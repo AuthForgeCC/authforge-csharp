@@ -776,17 +776,58 @@ public class HeartbeatTests
     }
 
     [Fact]
-    public void ValidateLicense_NetworkError_KeepsUrlErrorMessage()
+    public void ValidateLicense_NetworkError_IsTheCode_AndTheTextIsInTheError()
     {
         using var harness = new Harness($"http://127.0.0.1:{GetFreeTcpPort()}");
+
+        AssertValidateFailure(harness, "network_error");
+    }
+
+    [Fact]
+    public void ValidateLicense_DnsFailure_IsNetworkError()
+    {
+        // The name fails in the client's own handler: no lookup leaves the machine.
+        using var harness = new Harness("https://auth.authforge.invalid");
+        ReplaceHttpHandler(harness.Client, _ => throw new HttpRequestException(
+            "No such host is known. (auth.authforge.invalid:443)", new SocketException((int)SocketError.HostNotFound)));
+
+        AssertValidateFailure(harness, "network_error");
+    }
+
+    [Fact]
+    public void ValidateLicense_Timeout_IsTheCode_AndTheTextIsInTheError()
+    {
+        using var server = ScriptedServer.Hanging();
+        using var harness = new Harness(server.BaseUrl, requestTimeout: 1);
+
+        AssertValidateFailure(harness, "timeout");
+    }
+
+    [Theory]
+    [InlineData("{\"status\":\"success\"}", "missing_payload")]
+    [InlineData("<html>", "invalid_json_response")]
+    public void ValidateLicense_KeepsTheSdksOwnCodes(string body, string code)
+    {
+        using var server = ScriptedServer.Respond((200, body));
+        using var harness = new Harness(server.BaseUrl);
 
         var result = harness.Client.ValidateLicense("license-key");
 
         Assert.False(result.Valid);
-        Assert.StartsWith("url_error:", result.ErrorCode);
+        Assert.Equal(code, result.ErrorCode);
+    }
+
+    private static void AssertValidateFailure(Harness harness, string code)
+    {
+        var result = harness.Client.ValidateLicense("license-key");
+
+        Assert.False(result.Valid);
+        Assert.Equal(code, result.ErrorCode);
         var error = Assert.IsType<AuthForgeException>(result.Error);
-        Assert.Equal("network_error", error.Code);
+        Assert.Equal(code, error.Code);
+        Assert.StartsWith("url_error:", error.Message);
         Assert.Empty(harness.Failures);
+        Assert.Equal(new[] { TimeSpan.FromSeconds(2) }, harness.Sleeps);
     }
 
     private const string LicenseLimitMessage =
@@ -1174,6 +1215,23 @@ public class HeartbeatTests
         var field = typeof(AuthForgeClient).GetField(name, InstanceNonPublic);
         Assert.NotNull(field);
         field!.SetValue(client, value);
+    }
+
+    /// <summary>Answers the client's requests from <paramref name="respond"/> instead of the network.</summary>
+    private static void ReplaceHttpHandler(AuthForgeClient client, Func<HttpRequestMessage, HttpResponseMessage> respond)
+    {
+        ((HttpClient)GetField(client, "_httpClient")!).Dispose();
+        SetField(client, "_httpClient", new HttpClient(new StubHandler(respond)));
+    }
+
+    private sealed class StubHandler : HttpMessageHandler
+    {
+        private readonly Func<HttpRequestMessage, HttpResponseMessage> _respond;
+
+        public StubHandler(Func<HttpRequestMessage, HttpResponseMessage> respond) => _respond = respond;
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            => Task.FromResult(_respond(request));
     }
 
     private static int GetFreeTcpPort()

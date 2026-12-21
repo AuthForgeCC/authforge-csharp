@@ -9,6 +9,11 @@
 - **The minimum version**: `GetMinAppVersion()` and `GetLatestAppVersion()` return the versions you set in the dashboard, and `IsUpdateRequired()` and `IsUpdateAvailable()` compare them with `AppVersion`. The SDK only reports them; the session goes on.
 - An app that uses none of this behaves as before: no callback, no file and the same requests.
 
+### Fixes
+
+- **`ValidateLicense()` returns the documented code on a network failure.** When the request reached no server, `ValidateLicenseResult.ErrorCode` is now `network_error`, or `timeout` when the time ran out. Until now it held the exception's message (`url_error: <what the connection reported>`), so an app that compared the code with `network_error` or `timeout` never matched. The text is still in `Error.Message`. **Check this when upgrading** if your app looks for `url_error` in `ErrorCode`: compare with `network_error` and `timeout`, or read `Error.Message`. `Login()`, check-ins, renewals, `ActivateOffline()` and `SelfBan()` already reported these codes and are unchanged.
+- `ErrorCode` is never a sentence: a failure without a code of its own is `unknown_error`, as `LastFailure.Code` is after `Login()`. Every other code is the same as before.
+
 ## 3.1.0
 
 ### Added

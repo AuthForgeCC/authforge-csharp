@@ -108,7 +108,7 @@ Properties:
 |---|---|---|---|
 | `AutoRenew` | bool (get/set) | `true` | Keep the session going past its lifetime: in the default mode one check-in near the end of the session, and `/auth/renew` for a session that has lapsed; with online check-ins a `session_expired` answer renews. Set it before `Login()`. `false` behaves as 2.0.1. See [Session renewal](#session-renewal). |
 | `ExitOnFailure` | bool (get/set) | `false` | `true` restores 2.0.1: `Environment.Exit(1)` when a failure has no `onFailure` or `onFailure` throws. With `false` the SDK never exits the process. |
-| `AppVersion` | string? (get/set) | `null` | The version of your own app, for example `2.4.1`. Sent with `Login()`, `ValidateLicense()`, a renewal and `ActivateOffline()`, and recorded in your app's auth log; AuthForge decides nothing from it. Up to 64 characters: letters, digits, spaces and `. _ + - ( )`; the server ignores a value of another form. Set it before `Login()`; `null`, nothing is sent. |
+| `AppVersion` | string? (get/set) | `null` | The version of your own app, for example `2.4.1`. Sent with `Login()`, `ValidateLicense()`, a renewal and `ActivateOffline()`, and recorded in your app's auth log; AuthForge decides nothing from it. Up to 64 characters: ASCII letters, digits, spaces and `. _ + - ( )`, starting with a letter or a digit; the server ignores a value of another form. Set it before `Login()`; `null`, nothing is sent. |
 | `LastFailure` | `AuthForgeFailure?` (get) | `null` | The last reported failure: `Reason` (`login_failed`, `heartbeat_failed`, `offline_login_failed`), `Code` (`invalid_key`, `network_error`, `session_expired`, ...) and `Exception`. Recorded before `onFailure` runs, with or without one; a successful `Login()`, `LoginFromFile()` or `ActivateOffline()` clears it, `Logout()` does not. |
 | `HwidSource` | string (get) | | Where the HWID came from: `machine-id`, `legacy` (the fallback fingerprint, see [Hardware ID](#hardware-id)) or `override` (`hwidOverride`). |
 
@@ -293,7 +293,7 @@ If you set `onFailure`, `LoginFromFile()` still reports a file that does not ver
 What `ActivateOffline(string licenseKey, string? path = null)` does:
 
 - **It is an online call.** It sends `appSecret` when the client has one; an app that requires its app secret refuses the call without it (`app_secret_required`, see [Without the app secret](#without-the-app-secret)). Air-gapped builds never need the secret.
-- Sends `appId`, `licenseKey`, the same `hwid` that `Login()` sends (including `hwidOverride`) and a fresh `nonce` (and `appSecret` when the client has one), with the same retry policy as `Login()`.
+- Sends `appId`, `licenseKey`, the same `hwid` that `Login()` sends (including `hwidOverride`) and a fresh `nonce` (and `appSecret` and `appVersion` when the client has them), with the same retry policy as `Login()`.
 - **Verifies the returned file before writing anything**: signature against your public key(s), app id, and this machine's HWID. A file that fails is refused with `offline_file_rejected`; the verifier's reason (`bad_signature`, `wrong_app`, `hwid_mismatch`, ...) is in `ex.Message`.
 - When `path` is set, writes the file byte-for-byte and atomically (temp file in the same directory, then rename), creating parent directories. On any failure an existing file at `path` is left untouched. With `path` omitted, nothing is written and only the session starts.
 - On success, returns `true` and leaves the client exactly as `LoginFromFile()` would: offline session, variables, `GetOfflineLicense()`, no background thread.

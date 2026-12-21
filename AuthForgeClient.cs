@@ -227,8 +227,9 @@ namespace AuthForge
         /// The version of your own app, for example <c>2.4.1</c> (default <c>null</c>:
         /// nothing is sent). Sent with <see cref="Login"/>, <see cref="ValidateLicense"/>, a
         /// renewal and <c>ActivateOffline</c>, and recorded in the app's auth log; AuthForge
-        /// decides nothing from it. Up to 64 characters: letters, digits, spaces and
-        /// <c>. _ + - ( )</c>; the server ignores a value of another form. Set it before
+        /// decides nothing from it. Up to 64 characters: ASCII letters, digits, spaces
+        /// and <c>. _ + - ( )</c>, starting with a letter or a digit; the server ignores a value
+        /// of another form. Set it before
         /// <see cref="Login"/>.
         /// </summary>
         public string? AppVersion { get; set; }

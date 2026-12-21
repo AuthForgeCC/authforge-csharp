@@ -108,6 +108,7 @@ Properties:
 |---|---|---|---|
 | `AutoRenew` | bool (get/set) | `true` | Keep the session going past its lifetime: in the default mode one check-in near the end of the session, and `/auth/renew` for a session that has lapsed; with online check-ins a `session_expired` answer renews. Set it before `Login()`. `false` behaves as 2.0.1. See [Session renewal](#session-renewal). |
 | `ExitOnFailure` | bool (get/set) | `false` | `true` restores 2.0.1: `Environment.Exit(1)` when a failure has no `onFailure` or `onFailure` throws. With `false` the SDK never exits the process. |
+| `AppVersion` | string? (get/set) | `null` | The version of your own app, for example `2.4.1`. Sent with `Login()`, `ValidateLicense()`, a renewal and `ActivateOffline()`, and recorded in your app's auth log; AuthForge decides nothing from it. Up to 64 characters: letters, digits, spaces and `. _ + - ( )`; the server ignores a value of another form. Set it before `Login()`; `null`, nothing is sent. |
 | `LastFailure` | `AuthForgeFailure?` (get) | `null` | The last reported failure: `Reason` (`login_failed`, `heartbeat_failed`, `offline_login_failed`), `Code` (`invalid_key`, `network_error`, `session_expired`, ...) and `Exception`. Recorded before `onFailure` runs, with or without one; a successful `Login()`, `LoginFromFile()` or `ActivateOffline()` clears it, `Logout()` does not. |
 | `HwidSource` | string (get) | | Where the HWID came from: `machine-id`, `legacy` (the fallback fingerprint, see [Hardware ID](#hardware-id)) or `override` (`hwidOverride`). |
 

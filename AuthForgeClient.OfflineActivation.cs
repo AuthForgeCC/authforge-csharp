@@ -92,6 +92,7 @@ namespace AuthForge
             body["licenseKey"] = licenseKey;
             body["hwid"] = _hwid;
             body["nonce"] = GenerateNonce();
+            AddAppVersion(body);
 
             Dictionary<string, JsonElement> responseObj;
             try

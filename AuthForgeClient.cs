@@ -224,6 +224,16 @@ namespace AuthForge
         public bool ExitOnFailure { get; set; }
 
         /// <summary>
+        /// The version of your own app, for example <c>2.4.1</c> (default <c>null</c>:
+        /// nothing is sent). Sent with <see cref="Login"/>, <see cref="ValidateLicense"/>, a
+        /// renewal and <c>ActivateOffline</c>, and recorded in the app's auth log; AuthForge
+        /// decides nothing from it. Up to 64 characters: letters, digits, spaces and
+        /// <c>. _ + - ( )</c>; the server ignores a value of another form. Set it before
+        /// <see cref="Login"/>.
+        /// </summary>
+        public string? AppVersion { get; set; }
+
+        /// <summary>
         /// The last failure this client reported (<c>login_failed</c>, <c>heartbeat_failed</c>
         /// or <c>offline_login_failed</c>), recorded before <see cref="OnFailure"/> runs and
         /// whether or not it is set; <c>null</c> when there was none. A successful
@@ -554,6 +564,19 @@ namespace AuthForge
             return body;
         }
 
+        /// <summary>
+        /// Adds <c>appVersion</c> to a request body when the app gave its version; otherwise
+        /// the field is left out entirely.
+        /// </summary>
+        private void AddAppVersion(Dictionary<string, object?> body)
+        {
+            var version = AppVersion?.Trim();
+            if (!string.IsNullOrEmpty(version))
+            {
+                body["appVersion"] = version;
+            }
+        }
+
         public bool Login(string licenseKey)
         {
             if (string.IsNullOrEmpty(licenseKey))
@@ -606,6 +629,7 @@ namespace AuthForge
                 {
                     body["ttlSeconds"] = TtlSeconds.Value;
                 }
+                AddAppVersion(body);
 
                 var responseObj = PostJson("/auth/validate", body);
                 var parsed = ParseSignedValidateResponse(responseObj, SentNonce(body), _hwid, licenseKey, WallClock());
@@ -982,6 +1006,7 @@ namespace AuthForge
                 {
                     body["ttlSeconds"] = TtlSeconds.Value;
                 }
+                AddAppVersion(body);
                 var responseObj = PostJson(RenewPath, body);
                 responseObj.TryGetValue("status", out var statusElement);
                 if (!IsSuccessStatus(statusElement))
@@ -1183,6 +1208,7 @@ namespace AuthForge
             {
                 body["ttlSeconds"] = TtlSeconds.Value;
             }
+            AddAppVersion(body);
             // A network failure throws here; Login() reports it once, as login_failed.
             var responseObj = PostJson("/auth/validate", body);
             ApplySignedResponse(responseObj, SentNonce(body), licenseKey, SessionUpdate.Login);

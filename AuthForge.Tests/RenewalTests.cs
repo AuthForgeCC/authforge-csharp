@@ -651,7 +651,7 @@ public class RenewalTests
     /// the renewal after it, SelfBan before a session, and ActivateOffline (answered
     /// invalid_key; only its request matters here). Returns the six requests in that order.
     /// </summary>
-    private static IReadOnlyList<RecordedRequest> RunTheCalls(string? appSecret, int? ttlSeconds = null)
+    private static IReadOnlyList<RecordedRequest> RunTheCalls(string? appSecret, int? ttlSeconds = null, string? appVersion = null)
     {
         var clock = new FakeClock();
         using var api = new FakeApi(r => r.Path switch
@@ -662,6 +662,8 @@ public class RenewalTests
             _ => Session(r, clock.Wall),
         });
         using var harness = new Harness(api.BaseUrl, clock, onlineHeartbeat: true, ttlSeconds: ttlSeconds, appSecret: appSecret);
+        Assert.Null(harness.Client.AppVersion);
+        harness.Client.AppVersion = appVersion;
 
         Assert.True(harness.Client.Login(LicenseKey));
         Assert.True(harness.Client.ValidateLicense(LicenseKey).Valid);
@@ -730,6 +732,36 @@ public class RenewalTests
         Assert.Equal(WithSecretFields.Concat(new[] { "revokeLicense", "blacklistHwid", "blacklistIp" }), selfBan.Keys);
         // A check-in never carried the secret.
         Assert.Equal(CheckInFields, checkIn.Keys);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(7200)]
+    public void AppVersion_IsTheLastFieldOfTheCallsThatCarryIt(int? ttlSeconds)
+    {
+        var requests = RunTheCalls(AppSecret, ttlSeconds, "  2.4.1-beta.2+build.7 ");
+        var (login, validate, checkIn, renew, selfBan, activate) =
+            (requests[0], requests[1], requests[2], requests[3], requests[4], requests[5]);
+
+        var fields = ttlSeconds is null ? WithSecretFields : WithSecretFields.Append("ttlSeconds").ToArray();
+        foreach (var request in new[] { login, validate, renew })
+        {
+            Assert.Equal(fields.Append("appVersion"), request.Keys);
+            Assert.Equal("2.4.1-beta.2+build.7", request.Str("appVersion"));
+        }
+        Assert.Equal(WithSecretFields.Append("appVersion"), activate.Keys);
+        Assert.Equal("2.4.1-beta.2+build.7", activate.Str("appVersion"));
+        // A check-in and a self-ban do not carry it.
+        Assert.Equal(CheckInFields, checkIn.Keys);
+        Assert.DoesNotContain("appVersion", selfBan.Keys);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("   ")]
+    public void ABlankAppVersion_SendsNoField(string appVersion)
+    {
+        Assert.All(RunTheCalls(AppSecret, appVersion: appVersion), r => Assert.DoesNotContain("appVersion", r.Keys));
     }
 
     [Fact]

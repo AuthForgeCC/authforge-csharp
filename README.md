@@ -111,7 +111,7 @@ Properties:
 | `ExitOnFailure` | bool (get/set) | `false` | `true` restores 2.0.1: `Environment.Exit(1)` when a failure has no `onFailure` or `onFailure` throws. With `false` the SDK never exits the process. |
 | `AppVersion` | string? (get/set) | `null` | The version of your own app, for example `2.4.1`. Sent with `Login()`, `ValidateLicense()`, a renewal and `ActivateOffline()`, and recorded in your app's auth log; AuthForge decides nothing from it. Up to 64 characters: ASCII letters, digits, spaces and `. _ + - ( )`, starting with a letter or a digit; the server ignores a value of another form. Set it before `Login()`; `null`, nothing is sent. |
 | `OnMessage` | `Action<AppMessage>?` (get/set) | `null` | Receives each new message you wrote to your users in the dashboard. See [Remote messages](#remote-messages-and-the-minimum-version). |
-| `MessageStatePath` | string? (get/set) | `null` | The file in which the SDK remembers which show-once messages were delivered. The SDK creates it; without this no file is written and such a message comes once per start. |
+| `MessageStatePath` | string? (get/set) | `null` | The file in which the SDK remembers which show-once messages were delivered. By default one file per app in the user's own data folder; `MessageStatePath = ""` writes no file, and such a message then comes once per start. |
 | `LastFailure` | `AuthForgeFailure?` (get) | `null` | The last reported failure: `Reason` (`login_failed`, `heartbeat_failed`, `offline_login_failed`), `Code` (`invalid_key`, `network_error`, `session_expired`, ...) and `Exception`. Recorded before `onFailure` runs, with or without one; a successful `Login()`, `LoginFromFile()` or `ActivateOffline()` clears it, `Logout()` does not. |
 | `HwidSource` | string (get) | | Where the HWID came from: `machine-id`, `legacy` (the fallback fingerprint, see [Hardware ID](#hardware-id)) or `override` (`hwidOverride`). |
 
@@ -355,9 +355,6 @@ Write a message to everyone who runs your app, and set the oldest version you st
 
 ```csharp
 client.AppVersion = "2.4.1";
-// Your app's per-user data folder.
-client.MessageStatePath = Path.Combine(
-    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "YourApp", "authforge-messages.json");
 client.OnMessage = message =>
 {
     // Called from a background thread too: in WPF or WinForms, use the dispatcher or Invoke.
@@ -372,7 +369,7 @@ if (client.Login(licenseKey) && client.IsUpdateRequired() == true)
 
 - **Show the text as plain text.** `Title` and `Body` are text, whatever they look like. Never render them as HTML or Markdown.
 - `OnMessage` receives each message once per client: during `Login()`, `LoginFromFile()` and `ActivateOffline()`, before they return, and from the background check that brings a new one. With `onlineHeartbeat: true` that is within one check-in interval. Editing a message does not deliver it again. If the callback throws, the SDK writes one line to stderr and goes on; a show-once message is then delivered again at the next start.
-- **Show once.** A message marked **Show once** is delivered once on each computer when you use `MessageStatePath`. The SDK creates that file and keeps the ids of the delivered messages in it, and nothing else. It never overwrites a file it did not write. Copies of your app that start at the same moment can each receive the message. Without `MessageStatePath` the SDK writes no file, and such a message is delivered once per start.
+- **Show once.** A message marked **Show once** is delivered once on each computer (for each user of it). The SDK remembers its id in a file, which it creates when it delivers the first such message: `%LOCALAPPDATA%\AuthForge\messages` on Windows, `~/Library/Application Support/AuthForge/messages` on macOS, otherwise `$XDG_STATE_HOME/authforge/messages` or `~/.local/state/authforge/messages`, one file per app with nothing but ids in it. `MessageStatePath` names another file, and `MessageStatePath = ""` turns it off: the SDK then writes no file, and such a message is delivered once per start. The SDK never overwrites a file it did not write. Copies of your app that start at the same moment can each receive the message.
 - `GetAppMessages()` lists the current messages, the delivered ones included, for example for a news page in your app. A message is left out once its end has passed.
 - `IsUpdateRequired()` compares `AppVersion` with `GetMinAppVersion()`, and `IsUpdateAvailable()` with `GetLatestAppVersion()`: `true` when your app is older, `false` when it is not, or when you set no such version. The answer is `null` without a session, or when you set one but the version your app gives is missing or is not one to four whole numbers joined by dots (`2.4.1` can be compared, `2.4.1-beta` cannot).
 - `ValidateLicense()` delivers no message. An offline file holds the messages and versions from when it was made.

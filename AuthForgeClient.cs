@@ -246,7 +246,7 @@ namespace AuthForge
         /// <see cref="LoginFromFile"/> and <c>ActivateOffline</c> before they return, and on the
         /// background thread after a check that brought one. Each message once per client, by
         /// its id. A <see cref="AppMessage.ShowOnce"/> message is delivered once across restarts
-        /// when <see cref="MessageStatePath"/> is set, and once per start without it. Set it
+        /// (see <see cref="MessageStatePath"/>). Set it
         /// before <see cref="Login"/> and return soon. An exception it throws is written to
         /// stderr as one line; nothing else happens, except that a show-once message is then
         /// delivered again at the next start. It may call any method of the client. The texts
@@ -255,13 +255,14 @@ namespace AuthForge
         public Action<AppMessage>? OnMessage { get; set; }
 
         /// <summary>
-        /// A file in which the SDK remembers which show-once messages <see cref="OnMessage"/>
-        /// has received. Choose a place your app may write to and keeps between starts, for
-        /// example in its folder under <see cref="Environment.SpecialFolder.LocalApplicationData"/>.
+        /// The file in which the SDK remembers which show-once messages <see cref="OnMessage"/>
+        /// has received. With <c>null</c> (the default) it is a file for this app in the user's
+        /// own data folder: <c>%LOCALAPPDATA%\AuthForge\messages</c> on Windows,
+        /// <c>~/Library/Application Support/AuthForge/messages</c> on macOS, otherwise
+        /// <c>$XDG_STATE_HOME/authforge/messages</c> or <c>~/.local/state/authforge/messages</c>.
         /// The SDK creates the file and its folder when the first such message is delivered; it
         /// holds the ids of the messages and nothing else. A file the SDK did not write is never
-        /// overwritten. With <c>null</c> (the default) the SDK writes no file. Set it before
-        /// <see cref="Login"/>.
+        /// overwritten. With <c>""</c> the SDK writes no file. Set it before <see cref="Login"/>.
         /// </summary>
         public string? MessageStatePath { get; set; }
 
@@ -2786,7 +2787,7 @@ namespace AuthForge
             foreach (var message in pending)
             {
                 var id = message.Id;
-                var statePath = message.ShowOnce ? MessageStatePath : null;
+                var statePath = message.ShowOnce ? MessageStatePath ?? DefaultMessageStatePath(AppId, Os, EnvironmentFn) : null;
                 if (!string.IsNullOrEmpty(statePath))
                 {
                     try
@@ -2877,6 +2878,54 @@ namespace AuthForge
                 // No usable stderr (a GUI process): nothing else to do.
             }
         }
+
+        /// <summary>
+        /// The message state file of an app that names none: one per app in the user's own data
+        /// folder, the same for every AuthForge SDK. <c>null</c> when there is no such folder (a
+        /// service without <c>HOME</c>).
+        /// </summary>
+        internal static string? DefaultMessageStatePath(string appId, OSPlatform os, Func<string, string?> environment)
+        {
+            var home = environment("HOME");
+            var folder = "AuthForge";
+            string? data;
+            if (os == OSPlatform.Windows)
+            {
+                data = environment("LOCALAPPDATA");
+            }
+            else if (os == OSPlatform.OSX)
+            {
+                data = string.IsNullOrEmpty(home) ? null : Path.Combine(home!, "Library", "Application Support");
+            }
+            else
+            {
+                folder = "authforge";
+                data = environment("XDG_STATE_HOME");
+                if (string.IsNullOrEmpty(data) && !string.IsNullOrEmpty(home))
+                {
+                    data = Path.Combine(home!, ".local", "state");
+                }
+            }
+            if (string.IsNullOrEmpty(data) || !Path.IsPathRooted(data))
+            {
+                return null;
+            }
+            byte[] hash;
+            using (var sha256 = SHA256.Create())
+            {
+                hash = sha256.ComputeHash(Encoding.UTF8.GetBytes(appId));
+            }
+            var name = BitConverter.ToString(hash, 0, 16).Replace("-", string.Empty).ToLowerInvariant();
+            return Path.Combine(data!, folder, "messages", name + ".json");
+        }
+
+        private static OSPlatform Os =>
+            RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? OSPlatform.Windows
+            : RuntimeInformation.IsOSPlatform(OSPlatform.OSX) ? OSPlatform.OSX
+            : OSPlatform.Linux;
+
+        /// <summary>Environment variables; replaced in tests.</summary>
+        internal Func<string, string?> EnvironmentFn { get; set; } = Environment.GetEnvironmentVariable;
 
         /// <summary>How many delivered show-once messages the state file remembers.</summary>
         internal const int MessageStateLimit = 500;

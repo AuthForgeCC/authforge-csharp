@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using Xunit;
 
@@ -46,6 +47,7 @@ public partial class RenewalTests
             hwidOverride: "testhwid")
         {
             HeartbeatThreadEnabled = false,
+            MessageStatePath = string.Empty,
             WallClock = () => clock.Wall,
             MonotonicClock = () => clock.Mono,
         };
@@ -216,7 +218,7 @@ public partial class RenewalTests
         {
             var harness = new Harness(_api.BaseUrl, Clock, onlineHeartbeat: true);
             harness.Client.OnMessage = onMessage ?? (m => Received.Add(m.Id));
-            harness.Client.MessageStatePath = remember ? StatePath : null;
+            harness.Client.MessageStatePath = remember ? StatePath : string.Empty;
             _starts.Add(harness);
             return harness;
         }
@@ -296,7 +298,39 @@ public partial class RenewalTests
     }
 
     [Fact]
-    public void WithoutAStatePath_OrACallback_NoFileIsWritten()
+    public void WithoutAStatePath_TheFileIsInTheUsersDataFolder()
+    {
+        using var app = new MessageApp();
+        var home = app.Folder;
+        var state = Path.Combine(home, "state");
+        var name = Path.Combine("messages", "b58b0cb4ecdea3c65311b4ca8833fe47.json");
+        void Expect(OSPlatform os, string? expected, params (string Name, string Value)[] environment) =>
+            Assert.Equal(expected, AuthForgeClient.DefaultMessageStatePath(
+                "test-app", os, variable => environment.FirstOrDefault(e => e.Name == variable).Value));
+        Expect(OSPlatform.Windows, Path.Combine(home, "AuthForge", name), ("LOCALAPPDATA", home), ("HOME", state));
+        Expect(OSPlatform.OSX, Path.Combine(home, "Library", "Application Support", "AuthForge", name), ("HOME", home));
+        Expect(OSPlatform.Linux, Path.Combine(home, ".local", "state", "authforge", name), ("HOME", home));
+        Expect(OSPlatform.Linux, Path.Combine(state, "authforge", name), ("HOME", home), ("XDG_STATE_HOME", state));
+        Expect(OSPlatform.Windows, null);
+        Expect(OSPlatform.OSX, null);
+        Expect(OSPlatform.Linux, null, ("HOME", string.Empty));
+        Expect(OSPlatform.Linux, null, ("HOME", "relative"));
+
+        app.Send(Once);
+        for (var start = 0; start < 2; start++)
+        {
+            var client = app.Start().Client;
+            client.MessageStatePath = null;
+            client.EnvironmentFn = _ => home;
+            Assert.True(client.Login(LicenseKey));
+        }
+        Assert.Equal(new[] { "msg_1" }, app.Received);
+        var file = Assert.Single(Directory.GetFiles(home, "*", SearchOption.AllDirectories));
+        Assert.Equal("{\"shownMessages\":[\"msg_1\"]}\n", File.ReadAllText(file));
+    }
+
+    [Fact]
+    public void WithTheStateFileTurnedOff_OrWithoutACallback_NoFileIsWritten()
     {
         using var app = new MessageApp();
         app.Send(Once);

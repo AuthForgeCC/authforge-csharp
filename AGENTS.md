@@ -272,9 +272,8 @@ if (updatesUntil != null
 The app's owner writes messages and sets a minimum version in the dashboard (the app's Settings, Messages). Both are signed and only reported; the app decides what to show or block:
 
 ```csharp
-// Set all three before Login().
+// Set both before Login().
 client.AppVersion = appVersion;
-client.MessageStatePath = stateFile;
 client.OnMessage = message => dispatcher.BeginInvoke(() => ShowNotice(message.Title, message.Body)); // plain text
 if (client.Login(licenseKey) && client.IsUpdateRequired() == true)
 {
@@ -282,7 +281,7 @@ if (client.Login(licenseKey) && client.IsUpdateRequired() == true)
 }
 ```
 
-`OnMessage` gets each message once per client, before the login call returns or from a background check. `MessageStatePath` names a file in the app's per-user data folder in which the SDK remembers delivered show-once messages; without it no file is written and they come once per start. `GetAppMessages()` lists all current ones. `IsUpdateRequired()` is `null` when the SDK cannot tell (no session, or `AppVersion` missing or not one to four whole numbers joined by dots); do not treat that as outdated.
+`OnMessage` gets each message once per client, before the login call returns or from a background check. The SDK remembers delivered show-once messages in a file of its own in the user's data folder; `MessageStatePath` names another one, and `MessageStatePath = ""` writes none. `GetAppMessages()` lists all current ones. `IsUpdateRequired()` is `null` when the SDK cannot tell (no session, or `AppVersion` missing or not one to four whole numbers joined by dots); do not treat that as outdated.
 
 ### Custom error handling
 

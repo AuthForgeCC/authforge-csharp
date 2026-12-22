@@ -215,7 +215,8 @@ namespace AuthForge
         /// with the code <c>kill_switch</c> and your text in
         /// <see cref="AuthForgeException.KillSwitchMessage"/>; after "sign out everywhere" the
         /// code is <c>signed_out</c>. At a background check both have ended the session before
-        /// the callback runs.
+        /// the callback runs. A <see cref="Login"/> refused with one starts no session and
+        /// leaves a session the client already holds, which ends at its next check-in or renewal.
         /// </summary>
         public Action<string, Exception?>? OnFailure { get; }
         public int RequestTimeout { get; }
@@ -763,7 +764,11 @@ namespace AuthForge
         /// session, to revoke the license. <paramref name="blacklistIp"/> defaults to
         /// <c>false</c>, as on the server: one IP address is often a whole office, school or
         /// carrier NAT, so blocking it can lock out other customers. Failures throw; this never
-        /// calls <see cref="OnFailure"/> or exits.
+        /// calls <see cref="OnFailure"/> or exits. A server rejection is an
+        /// <see cref="ArgumentException"/> whose message is the code. The server signs no answer
+        /// to a self-ban, so <c>kill_switch</c> and <c>signed_out</c>, which this SDK takes only
+        /// from a signed refusal, are never reported here: an answer that carries one is
+        /// <c>unexpected_response: &lt;code&gt; without a signed refusal</c>.
         /// </summary>
         public Dictionary<string, object?> SelfBan(
             string? licenseKey = null,
@@ -811,7 +816,7 @@ namespace AuthForge
                 responseObj.TryGetValue("status", out var statusElement);
                 if (!IsSuccessStatus(statusElement))
                 {
-                    throw new ArgumentException(ServerErrorMessage(responseObj));
+                    throw SelfBanRejection(responseObj);
                 }
                 return ConvertToObjectMap(responseObj);
             }
@@ -836,9 +841,21 @@ namespace AuthForge
             preSessionResponse.TryGetValue("status", out var preSessionStatus);
             if (!IsSuccessStatus(preSessionStatus))
             {
-                throw new ArgumentException(ServerErrorMessage(preSessionResponse));
+                throw SelfBanRejection(preSessionResponse);
             }
             return ConvertToObjectMap(preSessionResponse);
+        }
+
+        /// <summary>
+        /// The failure of a refused self-ban: an <see cref="ArgumentException"/> whose message
+        /// is the unsigned code, as always. The two codes that only a signed refusal may carry
+        /// are not passed on as that text, since no signed part is read on this path.
+        /// </summary>
+        private ArgumentException SelfBanRejection(Dictionary<string, JsonElement> responseObj)
+        {
+            var code = ExtractServerError(responseObj);
+            return new ArgumentException(
+                SignedOnlyErrorCodes.Contains(code) ? WithoutSignedRefusalMessage(code) : ServerErrorMessage(responseObj));
         }
 
         /// <summary>Test hook: when <c>false</c>, <see cref="Login"/> starts no background thread.</summary>
@@ -1276,6 +1293,15 @@ namespace AuthForge
                 $"unexpected_response: status={DescribeJson(statusElement)}, error={DescribeJson(errorElement)}");
         }
 
+        /// <summary>
+        /// The text for <c>kill_switch</c> or <c>signed_out</c> as the unsigned code of an
+        /// answer: the SDK reports these two only from a refusal the server signed.
+        /// </summary>
+        private static string WithoutSignedRefusalMessage(string code)
+        {
+            return $"{UnexpectedResponseCode}: {code} without a signed refusal";
+        }
+
         /// <summary>What <see cref="ReadSignedFailure"/> found in a failed answer.</summary>
         internal enum SignedFailureKind
         {
@@ -1371,9 +1397,7 @@ namespace AuthForge
             var code = ExtractServerError(responseObj);
             if (SignedOnlyErrorCodes.Contains(code))
             {
-                return new AuthForgeException(
-                    UnexpectedResponseCode,
-                    $"{UnexpectedResponseCode}: {code} without a signed refusal");
+                return new AuthForgeException(UnexpectedResponseCode, WithoutSignedRefusalMessage(code));
             }
             var message = ServerErrorMessage(responseObj);
             return plainUnsigned ? new ArgumentException(message) : new AuthForgeException(code, message);

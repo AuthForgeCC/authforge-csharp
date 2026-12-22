@@ -44,7 +44,7 @@ namespace AuthForge
         /// The text you wrote for the kill switch in the dashboard, when <see cref="Code"/> is
         /// <c>kill_switch</c> and you wrote one; <c>null</c> when you wrote none, and for every
         /// other code. It is part of a refusal the server signed, so it is your text unchanged:
-        /// plain text of up to 200 characters, which may contain line breaks. Never render it as
+        /// one line of plain text of up to 200 characters. Show it as text; never render it as
         /// HTML or Markdown. <see cref="Exception.Message"/> holds it too, after <c>kill_switch: </c>.
         /// </summary>
         public string? KillSwitchMessage { get; private set; }

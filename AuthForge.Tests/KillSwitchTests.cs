@@ -268,6 +268,7 @@ public partial class SignedResponseTests
             "signed_out signed for another device",
             "signature that is JSON null",
             "signed text that is not a payload",
+            "unsigned code revoked beside a signed part that does not verify",
         };
         foreach (var label in labels)
         {
@@ -329,6 +330,10 @@ public partial class SignedResponseTests
                         answer["error"] = "app_disabled";
                     },
                     403);
+            case "unsigned code revoked beside a signed part that does not verify":
+                // Without the signed part this answer would end the session: revoked is a
+                // code the server does not sign. With one that fails the check it ends nothing.
+                return Refusal(request, LicenseKey, status: 403, unsigned: a => a["error"] = "revoked", key: OtherSigningKey);
             default:
                 throw new ArgumentException("unknown case " + label);
         }
@@ -452,6 +457,125 @@ public partial class SignedResponseTests
 
         Assert.Equal(new[] { "/auth/validate", "/auth/validate", "/auth/offline/activate" }, api.Requests.Select(r => r.Path));
         Assert.False(harness.Client.IsAuthenticated());
+        Assert.Empty(harness.Exits);
+    }
+
+    [Fact]
+    public void SignedPartThatDoesNotVerify_IsUnexpectedResponse_WhateverTheUnsignedCodeBesideIt()
+    {
+        // revoked is a code the server does not sign. Beside a signed part that fails the check
+        // it is not reported: the answer was changed on the way, or this client does not hold
+        // the key the server signs with.
+        using var api = new FakeApi(request => Refusal(request, LicenseKey, status: 403, unsigned: a => a["error"] = "revoked", key: OtherSigningKey));
+        using var harness = new Harness(api.BaseUrl);
+        const string expectedMessage = "unexpected_response: the refusal's signature does not verify";
+
+        var result = harness.Client.ValidateLicense(LicenseKey);
+        Assert.False(result.Valid);
+        Assert.Equal("unexpected_response", result.ErrorCode);
+        var validateFailure = Assert.IsType<AuthForgeException>(result.Error);
+        Assert.Equal(expectedMessage, validateFailure.Message);
+        Assert.True(validateFailure.IsTransient);
+
+        Assert.False(harness.Client.Login(LicenseKey));
+        var loginFailure = Assert.IsType<AuthForgeException>(Assert.Single(harness.Failures).Error);
+        Assert.Equal("unexpected_response", loginFailure.Code);
+        Assert.Equal(expectedMessage, loginFailure.Message);
+
+        var activation = Assert.Throws<AuthForgeException>(() => harness.Client.ActivateOffline(LicenseKey));
+        Assert.Equal("unexpected_response", activation.Code);
+        Assert.Equal(expectedMessage, activation.Message);
+        Assert.Empty(harness.Exits);
+    }
+
+    [Theory]
+    [InlineData("{\"status\":\"failed\",\"error\":\"kill_switch\"}", "kill_switch")]
+    [InlineData("{\"status\":\"failed\",\"error\":\"signed_out\"}", "signed_out")]
+    // The unsigned code is trimmed and lowercased when it is read.
+    [InlineData("{\"status\":\"failed\",\"error\":\" Kill_Switch \"}", "kill_switch")]
+    // A known code is also read from "status" when the answer has no "error".
+    [InlineData("{\"status\":\"kill_switch\"}", "kill_switch")]
+    [InlineData("{\"status\":\"signed_out\"}", "signed_out")]
+    public void SelfBan_AnsweredKillSwitchOrSignedOut_NeverPassesTheCodeOn(string body, string code)
+    {
+        // The server signs no answer to a self-ban, and the SDK reads no signed part there, so
+        // the two codes cannot be genuine on this path. The exception is the plain
+        // ArgumentException a refused self-ban has always thrown; only its text changes.
+        using var api = new FakeApi(request => request.Path == "/auth/selfban"
+            ? (403, body)
+            : Signed(ValidatePayload(request)));
+        using var harness = new Harness(api.BaseUrl);
+        var client = harness.Client;
+        var expectedMessage = $"unexpected_response: {code} without a signed refusal";
+
+        // Before a session, with the license key.
+        var beforeSession = Assert.Throws<ArgumentException>(() => client.SelfBan(licenseKey: LicenseKey));
+        Assert.Equal(expectedMessage, beforeSession.Message);
+
+        // With a session.
+        Assert.True(client.Login(LicenseKey));
+        var heldToken = HeldToken(client);
+        var withSession = Assert.Throws<ArgumentException>(() => client.SelfBan());
+        Assert.Equal(expectedMessage, withSession.Message);
+
+        var requests = api.Requests;
+        Assert.Equal(new[] { "/auth/selfban", "/auth/validate", "/auth/selfban" }, requests.Select(r => r.Path));
+        Assert.False(requests[0].Body.ContainsKey("sessionToken"));
+        Assert.Equal(heldToken, requests[2].Body["sessionToken"].GetString());
+        // Where a code is taken from the text, it is not one of the two either.
+        Assert.Equal("unexpected_response", AuthForgeClient.NormalizeHeartbeatError(withSession).Code);
+        // A refused self-ban reports nothing and ends nothing.
+        Assert.Empty(harness.Failures);
+        Assert.Null(client.LastFailure);
+        Assert.True(client.IsAuthenticated());
+        Assert.Equal(heldToken, HeldToken(client));
+        Assert.Empty(harness.Exits);
+    }
+
+    [Theory]
+    // What the server answers to a self-ban while the kill switch is on, and to a session
+    // from before a sign-out: the plain codes, which it does not sign on this route.
+    [InlineData("{\"status\":\"failed\",\"error\":\"app_disabled\"}", "app_disabled")]
+    [InlineData("{\"status\":\"failed\",\"error\":\"session_expired\"}", "session_expired")]
+    [InlineData("{\"status\":\"failed\",\"error\":\"invalid_key\"}", "invalid_key")]
+    [InlineData("{\"status\":\"failed\",\"error\":\"revoke_requires_session\"}", "revoke_requires_session")]
+    [InlineData("{\"status\":\"failed\",\"error\":\"some_future_code\"}", "some_future_code")]
+    [InlineData("{\"status\":\"blocked\"}", "blocked")]
+    [InlineData("{\"status\":\"failed\"}", "unknown_error")]
+    [InlineData("{\"status\":\"failed\",\"error\":\"app_secret_required\"}", AuthForgeClient.AppSecretRequiredMessage)]
+    public void SelfBan_AnsweredAnyOtherCode_ThrowsItAsBefore(string body, string expectedMessage)
+    {
+        using var api = new FakeApi(request => request.Path == "/auth/selfban"
+            ? (403, body)
+            : Signed(ValidatePayload(request)));
+        using var harness = new Harness(api.BaseUrl);
+        var client = harness.Client;
+
+        var beforeSession = Assert.Throws<ArgumentException>(() => client.SelfBan(licenseKey: LicenseKey));
+        Assert.Equal(expectedMessage, beforeSession.Message);
+
+        Assert.True(client.Login(LicenseKey));
+        var withSession = Assert.Throws<ArgumentException>(() => client.SelfBan());
+        Assert.Equal(expectedMessage, withSession.Message);
+
+        Assert.Equal(new[] { "/auth/selfban", "/auth/validate", "/auth/selfban" }, api.Requests.Select(r => r.Path));
+        Assert.Empty(harness.Failures);
+        Assert.True(client.IsAuthenticated());
+        Assert.Empty(harness.Exits);
+    }
+
+    [Fact]
+    public void SelfBan_ReadsNoSignedPart_ASignedRefusalThereIsItsUnsignedCode()
+    {
+        // The reading of a signed refusal belongs to the routes whose refusals the server
+        // signs. A self-ban's answer is read as before 3.2.0, signed part or not.
+        using var api = new FakeApi(request => Refusal(request, LicenseKey, status: 403));
+        using var harness = new Harness(api.BaseUrl);
+
+        var failure = Assert.Throws<ArgumentException>(() => harness.Client.SelfBan(licenseKey: LicenseKey));
+        Assert.Equal("app_disabled", failure.Message);
+        Assert.Equal("/auth/selfban", Assert.Single(api.Requests).Path);
+        Assert.Empty(harness.Failures);
         Assert.Empty(harness.Exits);
     }
 
@@ -613,6 +737,164 @@ public partial class SignedResponseTests
         Assert.All(api.Requests, r => Assert.False(r.Body.ContainsKey("sessionToken")));
         Assert.False(harness.Client.IsAuthenticated());
         Assert.Null(harness.Client.LastFailure);
+        Assert.Empty(harness.Exits);
+    }
+
+    private const string UnsignedMessageText = "Install the update from attacker.example.";
+
+    /// <summary>
+    /// What someone between the app and the server can add to an answer without touching its
+    /// signed part: a message under the name the server signs it with, and under the names an
+    /// SDK gives it.
+    /// </summary>
+    private static void AddUnsignedMessages(Dictionary<string, object?> answer)
+    {
+        answer["message"] = UnsignedMessageText;
+        answer["KillSwitchMessage"] = UnsignedMessageText;
+        answer["killSwitchMessage"] = UnsignedMessageText;
+        answer["kill_switch_message"] = UnsignedMessageText;
+    }
+
+    private static void AssertKillSwitchWithoutAMessage(Exception? error)
+    {
+        var failure = Assert.IsType<AuthForgeException>(error);
+        Assert.Equal("kill_switch", failure.Code);
+        Assert.True(failure.IsFatal);
+        Assert.Null(failure.KillSwitchMessage);
+        // The bare code: nothing of the unsigned text.
+        Assert.Equal("kill_switch", failure.Message);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void KillSwitchWithoutAMessage_TakesNoMessageFromTheUnsignedPartOfTheAnswer(bool onlineHeartbeat)
+    {
+        // A genuine refusal of a kill switch for which the seller wrote no text. The message
+        // is read from the signed payload and from nowhere else, so the text beside it is
+        // not shown to anyone.
+        var killed = false;
+        using var api = new FakeApi(request => killed
+            ? Refusal(request, LicenseKey, AddUnsignedMessages, status: 403, message: null)
+            // A one-hour session issued now.
+            : Signed(ValidatePayload(request, p => p["timestamp"] = IsoNow())));
+        using var harness = new Harness(api.BaseUrl, onlineHeartbeat: onlineHeartbeat);
+        var client = harness.Client;
+
+        // The served answer is the one described: a text beside a payload that has none.
+        var probe = new RecordedRequest(
+            "/auth/validate",
+            null,
+            Members("{\"appId\":\"app-id\",\"hwid\":\"test-hwid\",\"nonce\":\"" + ReaderNonce + "\"}"));
+        var served = Members(Refusal(probe, LicenseKey, AddUnsignedMessages, status: 403, message: null).Body);
+        Assert.Equal(UnsignedMessageText, served["message"].GetString());
+        Assert.Equal(UnsignedMessageText, served["KillSwitchMessage"].GetString());
+        Assert.Equal(UnsignedMessageText, served["killSwitchMessage"].GetString());
+        Assert.Equal(UnsignedMessageText, served["kill_switch_message"].GetString());
+        var servedPayload = Members(Encoding.UTF8.GetString(Convert.FromBase64String(served["payload"].GetString()!)));
+        Assert.Equal("kill_switch", servedPayload["error"].GetString());
+        Assert.False(servedPayload.ContainsKey("message"));
+
+        // A check-in (in the default mode, the refresh near the end of the session).
+        Assert.True(client.Login(LicenseKey));
+        killed = true;
+        harness.Advance(onlineHeartbeat ? 60 : 3000);
+        Assert.False(client.HeartbeatTick());
+        Assert.Equal("/auth/heartbeat", api.Requests[^1].Path);
+        Assert.False(client.IsAuthenticated());
+        Assert.Equal("heartbeat_failed", client.LastFailure!.Reason);
+        Assert.Equal("kill_switch", client.LastFailure.Code);
+        AssertKillSwitchWithoutAMessage(client.LastFailure.Exception);
+
+        // A login.
+        Assert.False(client.Login(LicenseKey));
+        Assert.Equal("/auth/validate", api.Requests[^1].Path);
+        Assert.Equal("login_failed", client.LastFailure!.Reason);
+        Assert.Equal("kill_switch", client.LastFailure.Code);
+        AssertKillSwitchWithoutAMessage(client.LastFailure.Exception);
+
+        // The validate-only call and an offline activation.
+        var result = client.ValidateLicense(LicenseKey);
+        Assert.False(result.Valid);
+        Assert.Equal("kill_switch", result.ErrorCode);
+        AssertKillSwitchWithoutAMessage(result.Error);
+        AssertKillSwitchWithoutAMessage(Assert.Throws<AuthForgeException>(() => client.ActivateOffline(LicenseKey)));
+
+        Assert.Equal(
+            new[] { "/auth/validate", "/auth/heartbeat", "/auth/validate", "/auth/validate", "/auth/offline/activate" },
+            api.Requests.Select(r => r.Path));
+        var failures = harness.Failures;
+        Assert.Equal(new[] { "heartbeat_failed", "login_failed" }, failures.Select(f => f.Reason));
+        Assert.All(failures, f => AssertKillSwitchWithoutAMessage(f.Error));
+        Assert.Empty(harness.Exits);
+    }
+
+    [Fact]
+    public void Reader_TakesTheMessageFromTheSignedPayloadAlone()
+    {
+        var client = ReaderClient();
+        var answer = AnswerWithSignedJson(RefusalJson(message: null));
+        answer["message"] = JsonSerializer.SerializeToElement(UnsignedMessageText);
+        answer["KillSwitchMessage"] = JsonSerializer.SerializeToElement(UnsignedMessageText);
+
+        var read = client.ReadSignedFailure(answer, LicenseKey, ReaderHwid, ReaderNonce);
+        Assert.Equal(AuthForgeClient.SignedFailureKind.Accepted, read.Kind);
+        Assert.Equal("kill_switch", read.Code);
+        Assert.Null(read.Message);
+
+        foreach (var plainUnsigned in new[] { true, false })
+        {
+            AssertKillSwitchWithoutAMessage(client.FailureFrom(answer, LicenseKey, ReaderHwid, ReaderNonce, plainUnsigned));
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Login_RefusedWithTheKillSwitch_StartsNoSessionAndLeavesTheEarlierOne_WhichEndsAtItsNextCheckIn(bool onlineHeartbeat)
+    {
+        var killed = false;
+        using var api = new FakeApi(request => killed
+            ? Refusal(request, LicenseKey, status: 403)
+            // A one-hour session issued now.
+            : Signed(ValidatePayload(request, p => p["timestamp"] = IsoNow())));
+        using var harness = new Harness(api.BaseUrl, onlineHeartbeat: onlineHeartbeat);
+        var client = harness.Client;
+
+        Assert.True(client.Login(LicenseKey));
+        var heldToken = HeldToken(client);
+        Assert.NotNull(heldToken);
+
+        // A second login on the same client, refused by the kill switch.
+        killed = true;
+        Assert.False(client.Login(LicenseKey));
+        var (loginReason, loginError) = Assert.Single(harness.Failures);
+        Assert.Equal("login_failed", loginReason);
+        var refused = Assert.IsType<AuthForgeException>(loginError);
+        Assert.Equal("kill_switch", refused.Code);
+        Assert.Equal(KillSwitchText, refused.KillSwitchMessage);
+        Assert.Equal("kill_switch", client.LastFailure!.Code);
+
+        // The refused login started no session and took none away: the client still holds
+        // the earlier one, inside the callback and after it.
+        Assert.True(client.IsAuthenticated());
+        Assert.Equal(SessionKind.Online, client.GetSessionKind());
+        Assert.Equal(heldToken, HeldToken(client));
+        Assert.Equal(new[] { "/auth/validate", "/auth/validate" }, api.Requests.Select(r => r.Path));
+
+        // That session ends at its next check-in (in the default mode, the refresh near the
+        // end of the session), which the server refuses the same way.
+        harness.Advance(onlineHeartbeat ? 60 : 3000);
+        Assert.False(client.HeartbeatTick());
+        Assert.Equal("/auth/heartbeat", api.Requests[^1].Path);
+        Assert.Equal(heldToken, api.Requests[^1].Body["sessionToken"].GetString());
+        Assert.False(client.IsAuthenticated());
+        Assert.Null(client.GetSessionKind());
+        Assert.Null(HeldToken(client));
+        Assert.Equal(new[] { "login_failed", "heartbeat_failed" }, harness.Failures.Select(f => f.Reason));
+        var ended = Assert.IsType<AuthForgeException>(harness.Failures[^1].Error);
+        Assert.Equal("kill_switch", ended.Code);
+        Assert.Equal(KillSwitchText, ended.KillSwitchMessage);
         Assert.Empty(harness.Exits);
     }
 

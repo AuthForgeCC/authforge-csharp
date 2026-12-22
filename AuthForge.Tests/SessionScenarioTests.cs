@@ -528,6 +528,7 @@ public class SessionScenarioTests
                 {
                     ["status"] = "failed",
                     ["error"] = entry.GetProperty("signedError").GetString(),
+                    ["sessionToken"] = "",
                 };
                 if (entry.TryGetProperty("message", out var message))
                 {

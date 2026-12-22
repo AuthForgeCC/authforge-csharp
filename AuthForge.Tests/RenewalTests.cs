@@ -17,7 +17,7 @@ namespace AuthForge.Tests;
 /// the server's clock is the client's wall clock, and every session lasts an hour.
 /// </summary>
 [Collection(TestNonceCollection.Name)]
-public class RenewalTests
+public partial class RenewalTests
 {
     private const string AppId = "renewal-app";
     private const string AppSecret = "renewal-app-secret";

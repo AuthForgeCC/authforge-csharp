@@ -240,6 +240,7 @@ namespace AuthForge
             }
 
             ApplyOfflineLicense(result);
+            DeliverMessages();
             return true;
         }
 

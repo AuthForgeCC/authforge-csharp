@@ -82,7 +82,7 @@ This activates once online and then runs through the grace period; with `AutoRen
 | `ttlSeconds` | `int?` | no | `null` (server default: 86400, 24h) | Requested grace period duration in seconds (the session token lifetime). Server clamps to `[3600, 604800]` (1h to 7d); preserved across online check-in refreshes. |
 | `hwidOverride` | `string?` | no | `null` | Optional custom HWID/subject string. When set to a non-empty value (for example `tg:123456789`), the SDK sends it instead of deriving the HWID from the OS machine id. |
 
-Properties: `AutoRenew` (get/set, default `true`; `false` = 2.0.1: no request after login in the default mode, the session ends with its TTL), `ExitOnFailure` (get/set, default `false`; `true` = 2.0.1's `Environment.Exit(1)` without a callback or when it throws), `AppVersion` (get/set, default `null`; the version of your own app, for example `2.4.1`, sent with `Login()`, `ValidateLicense()`, a renewal and `ActivateOffline()` and recorded in the auth log; AuthForge decides nothing from it; up to 64 characters: ASCII letters, digits, spaces and `. _ + - ( )`, starting with a letter or a digit, and the server ignores a value of another form; set it before `Login`), `LastFailure` (`AuthForgeFailure?`: `Reason`, `Code`, `Exception`; recorded before `onFailure`, cleared by a successful `Login`/`LoginFromFile`/`ActivateOffline`, not by `Logout`), `HwidSource` (`machine-id`, `legacy` or `override`).
+Properties: `AutoRenew` (get/set, default `true`; `false` = 2.0.1: no request after login in the default mode, the session ends with its TTL), `ExitOnFailure` (get/set, default `false`; `true` = 2.0.1's `Environment.Exit(1)` without a callback or when it throws), `AppVersion` (get/set, default `null`; the version of your own app, for example `2.4.1`, sent with `Login()`, `ValidateLicense()`, a renewal and `ActivateOffline()` and recorded in the auth log; AuthForge decides nothing from it; up to 64 characters: ASCII letters, digits, spaces and `. _ + - ( )`, starting with a letter or a digit, and the server ignores a value of another form; set it before `Login`), `OnMessage` (`Action<AppMessage>?`, get/set) and `MessageStatePath` (`string?`, get/set; both before `Login`, see [Remote messages](#remote-messages-and-the-minimum-version-only-when-asked)), `LastFailure` (`AuthForgeFailure?`: `Reason`, `Code`, `Exception`; recorded before `onFailure`, cleared by a successful `Login`/`LoginFromFile`/`ActivateOffline`, not by `Logout`), `HwidSource` (`machine-id`, `legacy` or `override`).
 
 For Telegram/Discord bot flows, prefer immutable IDs (`tg:<user_id>`, `discord:<user_id>`) instead of usernames.
 
@@ -132,6 +132,9 @@ new AuthForgeClient(appId, appSecret, publicKey, onlineHeartbeat: true);
 | `GetAppVariables()` | `Dictionary<string, object?>?` | App-scoped variables from `Login()`; kept across online check-ins |
 | `GetLicenseVariables()` | `Dictionary<string, object?>?` | License-scoped variables from `Login()`; kept across online check-ins |
 | `GetUpdatesUntil()` | `string?` | End of the license's update window (ISO 8601) from the latest signed payload (login, renewal, check-in) or the offline file; `null` when the license has none. The SDK decides nothing from it |
+| `GetAppMessages()` | `IReadOnlyList<AppMessage>` | The current messages of the app's owner, in the dashboard's order, delivered ones included |
+| `GetMinAppVersion()`, `GetLatestAppVersion()` | `string?` | The oldest version of the app still supported and the newest one, as its owner set them |
+| `IsUpdateRequired()`, `IsUpdateAvailable()` | `bool?` | Whether `AppVersion` is older than the minimum and than the newest version; `null` when the SDK cannot tell. Only reported |
 
 ## Error codes the server can return
 
@@ -264,6 +267,23 @@ if (updatesUntil != null
 
 `null` means the license has no window (do not treat it as ended). `ValidateLicense()` returns the same value as `UpdatesUntil` on a successful result.
 
+### Remote messages and the minimum version (only when asked)
+
+The app's owner writes messages and sets a minimum version in the dashboard (the app's Settings, Messages). Both are signed and only reported; the app decides what to show or block:
+
+```csharp
+// Set all three before Login().
+client.AppVersion = appVersion;
+client.MessageStatePath = stateFile;
+client.OnMessage = message => dispatcher.BeginInvoke(() => ShowNotice(message.Title, message.Body)); // plain text
+if (client.Login(licenseKey) && client.IsUpdateRequired() == true)
+{
+    ShowNotice("Update needed", $"Version {client.GetMinAppVersion()} or newer is supported.");
+}
+```
+
+`OnMessage` gets each message once per client, before the login call returns or from a background check. `MessageStatePath` names a file in the app's per-user data folder in which the SDK remembers delivered show-once messages; without it no file is written and they come once per start. `GetAppMessages()` lists all current ones. `IsUpdateRequired()` is `null` when the SDK cannot tell (no session, or `AppVersion` missing or not one to four whole numbers joined by dots); do not treat that as outdated.
+
 ### Custom error handling
 
 Reasons passed to `onFailure` include `login_failed` and `heartbeat_failed`. For `login_failed`, a server rejection surfaces as `ArgumentException` whose message is the server error code (e.g. `invalid_key`); network and HTTP errors are `AuthForgeException` (`network_error`, `timeout`, `http_error_<status>`). A network failure is reported once, as `login_failed`, not also as `network_error`. For `heartbeat_failed` it is always an `AuthForgeException` (see [Failure Handling](#failure-handling)).
@@ -282,6 +302,8 @@ onFailure: (reason, ex) =>
 
 ## Do NOT
 
+- Do not render a message's `Title` or `Body` as HTML or Markdown: they are plain text
+- Do not end the app because of `IsUpdateRequired()` unless the user asks for that; the usual reading is a notice with a way to update
 - Do not add the app secret to a build whose app does not require it: pass `null` as `appSecret`; the app ID and the public key are not secrets, and the build then contains nothing secret. Ask the user whether their app requires the app secret (a new app does not; dashboard: the app's Settings, General, "App secret requirement") instead of guessing
 - Do not hardcode the app secret as a plain string literal in source when the app does require it: use environment variables or encrypted config
 - Do not treat `app_secret_required` as a network blip or retry it: it is definitive: the app requires its app secret and the client has none; pass `appSecret`, or the app owner stops requiring it in the dashboard

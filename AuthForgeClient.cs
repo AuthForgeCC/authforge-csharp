@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
+using System.IO;
 using System.Linq;
 using System.Net.Http;
 using System.Net.NetworkInformation;
@@ -130,6 +131,9 @@ namespace AuthForge
         private double _receivedWall;
         private double _receivedMono;
         private AuthForgeFailure? _lastFailure;
+        // Ids handed to OnMessage by this client, and whether the state file's failure was reported.
+        private readonly HashSet<string> _deliveredMessageIds = new HashSet<string>(StringComparer.Ordinal);
+        private bool _messageStateWarned;
         private readonly string _hwid;
         private readonly string _hwidSource;
 
@@ -233,6 +237,30 @@ namespace AuthForge
         /// <see cref="Login"/>.
         /// </summary>
         public string? AppVersion { get; set; }
+
+        /// <summary>
+        /// Called with each new message of the app's owner: on <see cref="Login"/>,
+        /// <see cref="LoginFromFile"/> and <c>ActivateOffline</c> before they return, and on the
+        /// background thread after a check that brought one. Each message once per client, by
+        /// its id. A <see cref="AppMessage.ShowOnce"/> message is delivered once across restarts
+        /// when <see cref="MessageStatePath"/> is set, and once per start without it. Set it
+        /// before <see cref="Login"/> and return soon. An exception it throws is written to
+        /// stderr as one line; nothing else happens, except that a show-once message is then
+        /// delivered again at the next start. It may call any method of the client. The texts
+        /// are plain text: never render them as HTML or Markdown.
+        /// </summary>
+        public Action<AppMessage>? OnMessage { get; set; }
+
+        /// <summary>
+        /// A file in which the SDK remembers which show-once messages <see cref="OnMessage"/>
+        /// has received. Choose a place your app may write to and keeps between starts, for
+        /// example in its folder under <see cref="Environment.SpecialFolder.LocalApplicationData"/>.
+        /// The SDK creates the file and its folder when the first such message is delivered; it
+        /// holds the ids of the messages and nothing else. A file the SDK did not write is never
+        /// overwritten. With <c>null</c> (the default) the SDK writes no file. Set it before
+        /// <see cref="Login"/>.
+        /// </summary>
+        public string? MessageStatePath { get; set; }
 
         /// <summary>
         /// The last failure this client reported (<c>login_failed</c>, <c>heartbeat_failed</c>
@@ -600,13 +628,14 @@ namespace AuthForge
                     _lastFailure = null;
                 }
                 StartHeartbeatOnce();
-                return true;
             }
             catch (Exception ex)
             {
                 Fail("login_failed", ex);
                 return false;
             }
+            DeliverMessages();
+            return true;
         }
 
         /// <summary>
@@ -834,26 +863,27 @@ namespace AuthForge
                 outcome = TickFailure.Reported(NormalizeHeartbeatError(ex));
             }
 
-            AuthForgeException failure;
+            var failure = outcome?.Error;
             lock (_lock)
             {
                 if (generation != _sessionGeneration)
                 {
                     return _sessionKind == SessionKind.Online;
                 }
-                if (outcome is null)
-                {
-                    return true;
-                }
-                failure = outcome.Error;
-                if (failure.IsFatal)
+                if (failure != null && failure.IsFatal)
                 {
                     ClearSessionLocked();
                 }
-                else if (!outcome.Report)
-                {
-                    return true;
-                }
+            }
+
+            if (failure is null)
+            {
+                DeliverMessages();
+                return true;
+            }
+            if (failure.IsTransient && !outcome!.Report)
+            {
+                return true;
             }
 
             ReportBackgroundFailure(failure);
@@ -2525,6 +2555,337 @@ namespace AuthForge
             }
         }
 
+        /// <summary>
+        /// The current messages of the app's owner, in the dashboard's order; empty when there
+        /// are none or the client holds no session. They come from the latest signed payload: a
+        /// login, a renewal, a check-in, or the offline file, which holds the ones that were
+        /// current when it was made. A message is left out once its
+        /// <see cref="AppMessage.EndsAt"/> has passed. All current ones are listed, also those
+        /// <see cref="OnMessage"/> has already received.
+        /// </summary>
+        public IReadOnlyList<AppMessage> GetAppMessages()
+        {
+            lock (_lock)
+            {
+                return CurrentMessagesLocked();
+            }
+        }
+
+        /// <summary>
+        /// The oldest version of the app its owner still supports (for example <c>2.1.0</c>), or
+        /// <c>null</c> when none is set or the client holds no session.
+        /// </summary>
+        public string? GetMinAppVersion() => SignedAppVersion("minAppVersion");
+
+        /// <summary>The newest version of the app, as its owner set it, or <c>null</c>.</summary>
+        public string? GetLatestAppVersion() => SignedAppVersion("latestAppVersion");
+
+        /// <summary>
+        /// Whether this copy of the app (<see cref="AppVersion"/>) is older than
+        /// <see cref="GetMinAppVersion"/>. <c>false</c> also when no minimum is set.
+        /// <c>null</c> when the SDK cannot tell: the client holds no session, or there is a
+        /// minimum but <see cref="AppVersion"/> is not set or is not one to four whole numbers
+        /// joined by dots (<c>2.4.1</c> can be compared, <c>2.4.1-beta</c> cannot). The SDK only
+        /// reports it: the session goes on, and what to show or block is up to the app.
+        /// </summary>
+        public bool? IsUpdateRequired() => IsOlderThan("minAppVersion");
+
+        /// <summary>
+        /// Whether this copy of the app is older than <see cref="GetLatestAppVersion"/>.
+        /// <c>false</c> also when no latest version is set, and <c>null</c> as for
+        /// <see cref="IsUpdateRequired"/>.
+        /// </summary>
+        public bool? IsUpdateAvailable() => IsOlderThan("latestAppVersion");
+
+        private bool? IsOlderThan(string field)
+        {
+            lock (_lock)
+            {
+                if (_sessionData is null)
+                {
+                    return null;
+                }
+            }
+            var signed = VersionNumbers(SignedAppVersion(field));
+            if (signed is null)
+            {
+                return false;
+            }
+            var own = VersionNumbers(AppVersion?.Trim());
+            return own is null ? (bool?)null : CompareVersionNumbers(own, signed) < 0;
+        }
+
+        private string? SignedAppVersion(string field)
+        {
+            lock (_lock)
+            {
+                object? value = null;
+                _sessionData?.TryGetValue(field, out value);
+                var version = JsonText(value as JsonElement?);
+                return VersionNumbers(version) is null ? null : version;
+            }
+        }
+
+        /// <summary>
+        /// An app version as four numbers, or <c>null</c> when it is not one to four whole
+        /// numbers of at most nine digits joined by dots. A missing part counts as 0, so
+        /// <c>2.4</c> equals <c>2.4.0</c>.
+        /// </summary>
+        internal static int[]? VersionNumbers(string? version)
+        {
+            if (version is null || !AppVersionRegex.IsMatch(version))
+            {
+                return null;
+            }
+            var numbers = new int[4];
+            var parts = version.Split('.');
+            for (var i = 0; i < parts.Length; i++)
+            {
+                numbers[i] = int.Parse(parts[i], NumberStyles.None, CultureInfo.InvariantCulture);
+            }
+            return numbers;
+        }
+
+        internal static int CompareVersionNumbers(int[] left, int[] right)
+        {
+            for (var i = 0; i < left.Length; i++)
+            {
+                if (left[i] != right[i])
+                {
+                    return left[i] < right[i] ? -1 : 1;
+                }
+            }
+            return 0;
+        }
+
+        private static readonly Regex AppVersionRegex =
+            new Regex(@"^[0-9]{1,9}(\.[0-9]{1,9}){0,3}\z", RegexOptions.CultureInvariant);
+
+        /// <summary>A non-empty JSON string, or <c>null</c>.</summary>
+        private static string? JsonText(JsonElement? element)
+        {
+            var text = element?.ValueKind == JsonValueKind.String ? element.Value.GetString() : null;
+            return string.IsNullOrEmpty(text) ? null : text;
+        }
+
+        private static string? JsonText(JsonElement parent, string field) =>
+            parent.TryGetProperty(field, out var value) ? JsonText(value) : null;
+
+        /// <summary>The messages of the latest signed payload that have not ended.</summary>
+        private List<AppMessage> CurrentMessagesLocked()
+        {
+            var current = new List<AppMessage>();
+            if (_sessionData is null
+                || !_sessionData.TryGetValue("appMessages", out var value)
+                || !(value is JsonElement list)
+                || list.ValueKind != JsonValueKind.Array)
+            {
+                return current;
+            }
+            var now = ServerNowLocked();
+            foreach (var entry in list.EnumerateArray())
+            {
+                if (entry.ValueKind != JsonValueKind.Object)
+                {
+                    continue;
+                }
+                var id = JsonText(entry, "id");
+                var title = JsonText(entry, "title");
+                var endsAt = JsonText(entry, "endsAt");
+                if (id is null || title is null || (TryParseIsoSeconds(endsAt, out var ends) && now >= ends))
+                {
+                    continue;
+                }
+                var link = JsonText(entry, "link");
+                current.Add(new AppMessage
+                {
+                    Id = id,
+                    Title = title,
+                    Body = JsonText(entry, "body") ?? string.Empty,
+                    Severity = JsonText(entry, "severity") ?? "info",
+                    Link = link != null && link.StartsWith("https://", StringComparison.Ordinal) ? link : null,
+                    ShowOnce = entry.TryGetProperty("showOnce", out var once) && once.ValueKind == JsonValueKind.True,
+                    EndsAt = endsAt,
+                });
+            }
+            return current;
+        }
+
+        /// <summary>
+        /// The time to judge a message's end by, in Unix seconds. For an online session it is
+        /// the signed time of the latest answer plus the time since it arrived, so a local clock
+        /// that is wrong does not matter. An offline file has only the local clock, as its own
+        /// expiry has.
+        /// </summary>
+        private double ServerNowLocked()
+        {
+            if (_sessionKind == SessionKind.Online
+                && _sessionData != null
+                && _sessionData.TryGetValue("timestamp", out var value)
+                && value is JsonElement timestamp)
+            {
+                var elapsed = _sessionLifetime - SessionLeftLocked();
+                if (timestamp.ValueKind == JsonValueKind.Number && timestamp.TryGetDouble(out var unixSeconds))
+                {
+                    return unixSeconds + elapsed;
+                }
+                if (TryParseIsoSeconds(JsonText(timestamp), out var isoSeconds))
+                {
+                    return isoSeconds + elapsed;
+                }
+            }
+            return WallClock();
+        }
+
+        /// <summary>
+        /// Hands each message this client has not delivered yet to <see cref="OnMessage"/>.
+        /// Runs after a login, a renewal, a check-in or an offline file was accepted, with no
+        /// lock held. A message is delivered once per client, by its id, so an edited one is not
+        /// delivered again. A show-once message is also skipped when the state file has its id,
+        /// and its id is written there once the callback has returned: one whose callback threw
+        /// comes again at the next start.
+        /// </summary>
+        private void DeliverMessages()
+        {
+            var onMessage = OnMessage;
+            if (onMessage is null)
+            {
+                return;
+            }
+            List<AppMessage> pending;
+            lock (_lock)
+            {
+                pending = CurrentMessagesLocked().Where(message => _deliveredMessageIds.Add(message.Id)).ToList();
+            }
+            foreach (var message in pending)
+            {
+                var id = message.Id;
+                var statePath = message.ShowOnce ? MessageStatePath : null;
+                if (!string.IsNullOrEmpty(statePath))
+                {
+                    try
+                    {
+                        if (ReadMessageState(statePath!).Contains(id))
+                        {
+                            continue;
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        WarnMessageState(statePath!, ex);
+                        statePath = null;
+                    }
+                }
+                try
+                {
+                    onMessage(message);
+                }
+                catch (Exception ex)
+                {
+                    WarnQuietly($"AuthForge: OnMessage threw {ex.GetType().Name}: {ex.Message}");
+                    continue;
+                }
+                if (!string.IsNullOrEmpty(statePath))
+                {
+                    try
+                    {
+                        RecordShownMessage(statePath!, id);
+                    }
+                    catch (Exception ex)
+                    {
+                        WarnMessageState(statePath!, ex);
+                    }
+                }
+            }
+        }
+
+        /// <summary>Says once that show-once messages cannot be remembered.</summary>
+        private void WarnMessageState(string path, Exception error)
+        {
+            lock (_lock)
+            {
+                if (_messageStateWarned)
+                {
+                    return;
+                }
+                _messageStateWarned = true;
+            }
+            WarnQuietly(
+                $"AuthForge: cannot use the message state file {path} ({error.Message}); "
+                + "show-once messages are shown again at the next start");
+        }
+
+        private void WarnQuietly(string message)
+        {
+            try
+            {
+                WarnFn(message);
+            }
+            catch
+            {
+                // No usable stderr (a GUI process): nothing else to do.
+            }
+        }
+
+        /// <summary>How many delivered show-once messages the state file remembers.</summary>
+        internal const int MessageStateLimit = 500;
+
+        /// <summary>One writer at a time, for several clients in one process.</summary>
+        private static readonly object MessageStateLock = new object();
+
+        /// <summary>
+        /// The ids in the message state file; none when there is no file yet. Throws when it
+        /// cannot be read or is not a file the SDK wrote, so that another file is never
+        /// overwritten.
+        /// </summary>
+        private static List<string> ReadMessageState(string path)
+        {
+            string content;
+            try
+            {
+                content = File.ReadAllText(path);
+            }
+            catch (Exception ex) when (ex is FileNotFoundException || ex is DirectoryNotFoundException)
+            {
+                return new List<string>();
+            }
+            if (string.IsNullOrWhiteSpace(content))
+            {
+                return new List<string>();
+            }
+            using (var state = JsonDocument.Parse(content))
+            {
+                if (state.RootElement.ValueKind != JsonValueKind.Object
+                    || !state.RootElement.TryGetProperty("shownMessages", out var shown)
+                    || shown.ValueKind != JsonValueKind.Array)
+                {
+                    throw new InvalidDataException("not an AuthForge message state file");
+                }
+                return shown.EnumerateArray()
+                    .Where(entry => entry.ValueKind == JsonValueKind.String)
+                    .Select(entry => entry.GetString()!)
+                    .ToList();
+            }
+        }
+
+        /// <summary>
+        /// Adds an id to the message state file. It is read again first, because another client
+        /// or another copy of the app may have written to it, and replaced with one rename.
+        /// </summary>
+        private static void RecordShownMessage(string path, string id)
+        {
+            lock (MessageStateLock)
+            {
+                var shown = ReadMessageState(path);
+                shown.RemoveAll(entry => entry == id);
+                shown.Add(id);
+                shown.RemoveRange(0, Math.Max(0, shown.Count - MessageStateLimit));
+                ReplaceFile(
+                    path,
+                    JsonSerializer.Serialize(new Dictionary<string, List<string>> { ["shownMessages"] = shown }) + "\n");
+            }
+        }
+
         public Dictionary<string, object?>? GetAppVariables()
         {
             lock (_lock)
@@ -2611,6 +2972,27 @@ namespace AuthForge
             }
             return result;
         }
+    }
+
+    /// <summary>
+    /// A message the app's owner wrote in the AuthForge dashboard, as the server signed it.
+    /// <see cref="Title"/> and <see cref="Body"/> are plain text, whatever they look like: show
+    /// them as text and never render them as HTML or Markdown.
+    /// </summary>
+    public sealed class AppMessage
+    {
+        public string Id { get; set; } = string.Empty;
+        public string Title { get; set; } = string.Empty;
+        /// <summary>May be empty, and may contain line breaks (<c>\n</c>).</summary>
+        public string Body { get; set; } = string.Empty;
+        /// <summary><c>info</c>, <c>warning</c> or <c>critical</c>.</summary>
+        public string Severity { get; set; } = "info";
+        /// <summary>An <c>https://</c> address, or <c>null</c>.</summary>
+        public string? Link { get; set; }
+        /// <summary>The owner wants it shown once on each machine; see <see cref="AuthForgeClient.MessageStatePath"/>.</summary>
+        public bool ShowOnce { get; set; }
+        /// <summary>When it stops being current (ISO 8601), or <c>null</c>.</summary>
+        public string? EndsAt { get; set; }
     }
 
     public sealed class ValidateLicenseResult

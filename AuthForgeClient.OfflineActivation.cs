@@ -75,6 +75,7 @@ namespace AuthForge
                 }
                 ApplyOfflineLicense(result.Verified);
                 LastOfflineActivationReplay = replay;
+                DeliverMessages();
                 return true;
             }
             catch (AuthForgeException)
@@ -146,6 +147,21 @@ namespace AuthForge
         /// </summary>
         private static void WriteFileAtomic(string path, string contents)
         {
+            try
+            {
+                ReplaceFile(path, contents);
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is NotSupportedException || ex is ArgumentException || ex is System.Security.SecurityException)
+            {
+                throw new AuthForgeException(
+                    "file_write_failed",
+                    "file_write_failed: " + ex.Message + " (the machine is activated; activating again returns the same file for free)",
+                    ex);
+            }
+        }
+
+        private static void ReplaceFile(string path, string contents)
+        {
             string tempPath = string.Empty;
             try
             {
@@ -179,13 +195,6 @@ namespace AuthForge
                 }
 #endif
                 tempPath = string.Empty;
-            }
-            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is NotSupportedException || ex is ArgumentException || ex is System.Security.SecurityException)
-            {
-                throw new AuthForgeException(
-                    "file_write_failed",
-                    "file_write_failed: " + ex.Message + " (the machine is activated; activating again returns the same file for free)",
-                    ex);
             }
             finally
             {

@@ -28,6 +28,7 @@ Everything in this list ships in `AuthForgeClient.cs` today:
 - **Offline license files (`.authforge`)**: `LoginFromFile()` / `VerifyLicenseFile()` verify a cloud-minted, Ed25519-signed file with zero network access for air-gapped machines.
 - **Self-serve offline activation**: `ActivateOffline()` turns a license key into a lifetime, HWID-bound `.authforge` file with one online call, so a one-time-purchase app runs offline from then on.
 - **Update windows**: `GetUpdatesUntil()` reports the signed end of the license's update window, for apps that charge for major upgrades or sell a year of updates (see [Update windows](#update-windows)).
+- **Remote messages and the minimum version**: `OnMessage` and `GetAppMessages()` hand your app the messages you write in the dashboard, and `IsUpdateRequired()` says when a copy is older than the oldest version you support (see [Remote messages](#remote-messages-and-the-minimum-version)).
 - **Self-ban** (`SelfBan(...)`) for anti-tamper response, both pre-session and post-session.
 - **Grace period duration** (`ttlSeconds`) with server-side clamping to `[3600, 604800]` (1h to 7d).
 - **App variables / license variables** for feature flags and tiered licensing.
@@ -109,6 +110,8 @@ Properties:
 | `AutoRenew` | bool (get/set) | `true` | Keep the session going past its lifetime: in the default mode one check-in near the end of the session, and `/auth/renew` for a session that has lapsed; with online check-ins a `session_expired` answer renews. Set it before `Login()`. `false` behaves as 2.0.1. See [Session renewal](#session-renewal). |
 | `ExitOnFailure` | bool (get/set) | `false` | `true` restores 2.0.1: `Environment.Exit(1)` when a failure has no `onFailure` or `onFailure` throws. With `false` the SDK never exits the process. |
 | `AppVersion` | string? (get/set) | `null` | The version of your own app, for example `2.4.1`. Sent with `Login()`, `ValidateLicense()`, a renewal and `ActivateOffline()`, and recorded in your app's auth log; AuthForge decides nothing from it. Up to 64 characters: ASCII letters, digits, spaces and `. _ + - ( )`, starting with a letter or a digit; the server ignores a value of another form. Set it before `Login()`; `null`, nothing is sent. |
+| `OnMessage` | `Action<AppMessage>?` (get/set) | `null` | Receives each new message you wrote to your users in the dashboard. See [Remote messages](#remote-messages-and-the-minimum-version). |
+| `MessageStatePath` | string? (get/set) | `null` | The file in which the SDK remembers which show-once messages were delivered. The SDK creates it; without this no file is written and such a message comes once per start. |
 | `LastFailure` | `AuthForgeFailure?` (get) | `null` | The last reported failure: `Reason` (`login_failed`, `heartbeat_failed`, `offline_login_failed`), `Code` (`invalid_key`, `network_error`, `session_expired`, ...) and `Exception`. Recorded before `onFailure` runs, with or without one; a successful `Login()`, `LoginFromFile()` or `ActivateOffline()` clears it, `Logout()` does not. |
 | `HwidSource` | string (get) | | Where the HWID came from: `machine-id`, `legacy` (the fallback fingerprint, see [Hardware ID](#hardware-id)) or `override` (`hwidOverride`). |
 
@@ -346,6 +349,34 @@ if (client.Login(licenseKey))
 - In an offline file it is the value at the time the file was made (`GetOfflineLicense()!.UpdatesUntil`, also `GetUpdatesUntil()`). A later renewal reaches that machine only with a new file.
 - `null` means the license has no window, not that it has ended. The usual reading is "no limit".
 
+## Remote messages and the minimum version
+
+Write a message to everyone who runs your app, and set the oldest version you still support, in the dashboard (the app's Settings, Messages) or with the Developer API. The app gets both in the signed answer, so nobody on the way can change them. The SDK only reports them: it shows nothing, blocks nothing and never opens a link. More on [Remote messages](https://docs.authforge.cc/features/remote-messages).
+
+```csharp
+client.AppVersion = "2.4.1";
+// Your app's per-user data folder.
+client.MessageStatePath = Path.Combine(
+    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "YourApp", "authforge-messages.json");
+client.OnMessage = message =>
+{
+    // Called from a background thread too: in WPF or WinForms, use the dispatcher or Invoke.
+    Console.WriteLine($"{message.Severity}: {message.Title}\n{message.Body}\n{message.Link}");
+};
+
+if (client.Login(licenseKey) && client.IsUpdateRequired() == true)
+{
+    Console.WriteLine($"Please update to {client.GetLatestAppVersion() ?? client.GetMinAppVersion()} or newer.");
+}
+```
+
+- **Show the text as plain text.** `Title` and `Body` are text, whatever they look like. Never render them as HTML or Markdown.
+- `OnMessage` receives each message once per client: during `Login()`, `LoginFromFile()` and `ActivateOffline()`, before they return, and from the background check that brings a new one. With `onlineHeartbeat: true` that is within one check-in interval. Editing a message does not deliver it again. If the callback throws, the SDK writes one line to stderr and goes on; a show-once message is then delivered again at the next start.
+- **Show once.** A message marked **Show once** is delivered once on each computer when you use `MessageStatePath`. The SDK creates that file and keeps the ids of the delivered messages in it, and nothing else. It never overwrites a file it did not write. Without `MessageStatePath` the SDK writes no file, and such a message is delivered once per start.
+- `GetAppMessages()` lists the current messages, the delivered ones included, for example for a news page in your app. A message is left out once its end has passed.
+- `IsUpdateRequired()` compares `AppVersion` with `GetMinAppVersion()`, and `IsUpdateAvailable()` with `GetLatestAppVersion()`: `true` when your app is older, `false` when it is not, or when you set no such version. The answer is `null` without a session, or when you set one but the version your app gives is missing or is not one to four whole numbers joined by dots (`2.4.1` can be compared, `2.4.1-beta` cannot).
+- `ValidateLicense()` delivers no message. An offline file holds the messages and versions from when it was made.
+
 ## Billing
 
 - **One `Login()` or `ValidateLicense()` call = 1 credit** (one `/auth/validate` debit each).
@@ -375,6 +406,9 @@ A desktop app running 6h/day with online check-ins at a 15-minute interval burns
 | `GetAppVariables()` | `Dictionary<string, object?>?` | App-scoped variables map from `Login()`; kept across online check-ins |
 | `GetLicenseVariables()` | `Dictionary<string, object?>?` | License-scoped variables map from `Login()`; kept across online check-ins |
 | `GetUpdatesUntil()` | `string?` | End of the license's update window (ISO 8601) from the latest signed payload or the offline file; `null` when the license has none. Informational: see [Update windows](#update-windows) |
+| `GetAppMessages()` | `IReadOnlyList<AppMessage>` | The current messages of the app's owner, in the dashboard's order, delivered ones included. See [Remote messages](#remote-messages-and-the-minimum-version). |
+| `GetMinAppVersion()`, `GetLatestAppVersion()` | `string?` | The oldest version of the app still supported and the newest one, as its owner set them |
+| `IsUpdateRequired()`, `IsUpdateAvailable()` | `bool?` | Whether `AppVersion` is older than the minimum and than the newest version; `null` when the SDK cannot tell. Only reported |
 
 ## Failure Handling
 
@@ -522,7 +556,7 @@ For non-device identities (for example Telegram users), pass `hwidOverride` such
 
 ## Test Vectors
 
-The `test_vectors.json` file is shared across all SDKs and validates cross-language Ed25519 verification behavior. `offline_license_vectors.json` (generated from a fixed test seed in the Node SDK repo) is the cross-SDK conformance suite for `.authforge` offline license files: good files plus the `bad_signature`, wrong key, `wrong_app`, `expired`, `hwid_mismatch`, `unsupported_version` and `bad_armor` rejects. `self_serve_activation_vectors.json` is the cross-SDK conformance suite for `ActivateOffline()`: mocked `/auth/offline/activate` responses with the expected outcome, written file, error code and classification. `hwid_vectors.json` (generated by `authforge-node/generate_hwid_vectors.mjs`) is the cross-SDK conformance suite for HWID v2: the derivation, machine id normalization, and the `ioreg` / `reg.exe` output parsers (the SDK reads the registry directly; the `reg.exe` parser stays for the shared vectors). `session_scenario_vectors.json` (generated by `authforge-node/generate_session_scenario_vectors.mjs`) holds the cross-SDK session scenarios: login, background checks, lost responses, the clocks and renewal, which `SessionScenarioTests` runs against a local socket server.
+The `test_vectors.json` file is shared across all SDKs and validates cross-language Ed25519 verification behavior. `offline_license_vectors.json` (generated from a fixed test seed in the Node SDK repo) is the cross-SDK conformance suite for `.authforge` offline license files: good files plus the `bad_signature`, wrong key, `wrong_app`, `expired`, `hwid_mismatch`, `unsupported_version` and `bad_armor` rejects. `self_serve_activation_vectors.json` is the cross-SDK conformance suite for `ActivateOffline()`: mocked `/auth/offline/activate` responses with the expected outcome, written file, error code and classification. `hwid_vectors.json` (generated by `authforge-node/generate_hwid_vectors.mjs`) is the cross-SDK conformance suite for HWID v2: the derivation, machine id normalization, and the `ioreg` / `reg.exe` output parsers (the SDK reads the registry directly; the `reg.exe` parser stays for the shared vectors). `session_scenario_vectors.json` (generated by `authforge-node/generate_session_scenario_vectors.mjs`) holds the cross-SDK session scenarios: login, background checks, lost responses, the clocks and renewal, which `SessionScenarioTests` runs against a local socket server. `app_messages_vectors.json` (from the AuthForge server's tests, copied unmodified into every SDK) holds signed answers and an offline file with messages and versions, and how versions compare.
 
 ## Requirements
 

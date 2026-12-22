@@ -15,6 +15,11 @@ namespace AuthForge
     /// sent none; definitive) keeps that <see cref="Code"/>, and its message adds what to
     /// change: pass <c>appSecret</c>, or stop requiring it in the dashboard under the app's
     /// Settings, General, "App secret requirement".
+    /// A <c>kill_switch</c> failure (the app's kill switch is on; definitive) keeps that
+    /// <see cref="Code"/>; when you wrote a message in the dashboard, the exception's message is
+    /// <c>kill_switch: </c> followed by that text, and <see cref="KillSwitchMessage"/> holds the
+    /// text alone. <c>kill_switch</c> and <c>signed_out</c> ("sign out everywhere"; definitive)
+    /// are reported only from a refusal the server signed for the request it answers.
     /// </summary>
     public sealed class AuthForgeException : Exception
     {
@@ -24,7 +29,25 @@ namespace AuthForge
             Code = code ?? throw new ArgumentNullException(nameof(code));
         }
 
+        /// <summary>
+        /// The failure of a signed refusal that carries a text for the user: the message is
+        /// the code, a colon and the text, and <see cref="KillSwitchMessage"/> is the text.
+        /// </summary>
+        internal static AuthForgeException WithKillSwitchMessage(string code, string text)
+        {
+            return new AuthForgeException(code, code + ": " + text) { KillSwitchMessage = text };
+        }
+
         public string Code { get; }
+
+        /// <summary>
+        /// The text you wrote for the kill switch in the dashboard, when <see cref="Code"/> is
+        /// <c>kill_switch</c> and you wrote one; <c>null</c> when you wrote none, and for every
+        /// other code. It is part of a refusal the server signed, so it is your text unchanged:
+        /// plain text of up to 200 characters, which may contain line breaks. Never render it as
+        /// HTML or Markdown. <see cref="Exception.Message"/> holds it too, after <c>kill_switch: </c>.
+        /// </summary>
+        public string? KillSwitchMessage { get; private set; }
 
         /// <summary>True when AuthForge gave no verdict on the session, so a later check-in can succeed.</summary>
         public bool IsTransient => AuthForgeClient.IsTransientError(Code);
@@ -53,14 +76,19 @@ namespace AuthForge
         public string Reason { get; }
 
         /// <summary>
-        /// The server's error code (<c>invalid_key</c>, <c>revoked</c>, <c>hwid_mismatch</c>, ...)
+        /// The server's error code (<c>invalid_key</c>, <c>revoked</c>, <c>hwid_mismatch</c>,
+        /// <c>kill_switch</c>, <c>signed_out</c>, ...)
         /// or an SDK code (<c>network_error</c>, <c>timeout</c>, <c>session_expired</c>,
         /// <c>signature_mismatch</c>, ...). For <c>offline_login_failed</c> it is the offline
         /// file error (<c>bad_signature</c>, <c>expired</c>, ...) or <c>read_error</c>.
         /// </summary>
         public string Code { get; }
 
-        /// <summary>The exception passed to <c>onFailure</c>, when there was one.</summary>
+        /// <summary>
+        /// The exception passed to <c>onFailure</c>, when there was one. For <c>kill_switch</c>
+        /// it is an <see cref="AuthForgeException"/> whose
+        /// <see cref="AuthForgeException.KillSwitchMessage"/> is the text you wrote.
+        /// </summary>
         public Exception? Exception { get; }
 
         public override string ToString() => $"{Reason}: {Code}";

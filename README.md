@@ -160,7 +160,7 @@ With `AutoRenew` (on by default), a running app keeps its session without a new 
 | Default mode, a fifth of the session left (or two `heartbeatInterval`s, if that is more) | one `POST /auth/heartbeat` | a check-in: 10 check-ins = 1 credit |
 | A check-in answered `session_expired` (a token past its end, or signed with a rotated secret), or the session's lifetime ran out (a long sleep, an outage) | `POST /auth/renew` | 1 credit, like a login |
 
-A renewal is checked like a login response and replaces the session and both variable maps. It never takes a seat: a device whose seat was reset loses its session at renewal, and only a deliberate `Login()` takes a free seat again. A definitive answer (`revoked`, `expired`, `hwid_mismatch`, ...) ends the session. A transient failure keeps the session while its lifetime lasts (online check-ins report it; the default mode retries silently at the next tick) and ends it with `session_expired` once the lifetime is over. Against a server without the route (404) a session ends at the end of its lifetime, as before.
+A renewal sends the license key, the HWID, a fresh nonce and the session token it renews (and the app secret when the client has one, and `ttlSeconds` and `AppVersion` when set). It is checked like a login response and replaces the session and both variable maps. It never takes a seat: a device whose seat was reset loses its session at renewal, and only a deliberate `Login()` takes a free seat again. A definitive answer (`revoked`, `expired`, `hwid_mismatch`, ...) ends the session. A transient failure keeps the session while its lifetime lasts (online check-ins report it; the default mode retries silently at the next tick) and ends it with `session_expired` once the lifetime is over. Against a server without the route (404) a session ends at the end of its lifetime, as before.
 
 **Clocks**: a session's lifetime is its signed expiry (the license's expiry, if earlier) minus its signed issue time, counted from when the client received it on both the wall clock and the monotonic clock, whichever has moved further. So a clock that is off by a constant (a wrong time zone, a dual-boot offset) does not shorten a session, setting the clock back does not stretch one, and sleep still counts. `IsAuthenticated()` is false once the lifetime is over, even before the next background check; a response with no lifetime left is refused as `session_expired`.
 
@@ -312,7 +312,7 @@ Errors (`ex.Code`):
 | `offline_activation_limit_reached` | yes | Every machine slot on the license is used. HWID resets do not free them: tell the buyer to contact the vendor |
 | `hwid_mismatch` | yes | No free seat for this machine |
 | `offline_file_rejected` | yes | The returned file failed local verification; nothing was written |
-| `revoked`, `expired`, `blocked`, `invalid_app`, `app_secret_required`, `app_disabled` | yes | As for `Login()` |
+| `revoked`, `expired`, `blocked`, `invalid_app`, `app_secret_required`, `app_disabled`, `kill_switch` | yes | As for `Login()`; for `kill_switch` see [Kill switch and sign out everywhere](#kill-switch-and-sign-out-everywhere) |
 | `invalid_key`, `no_credits`, `rate_limited`, `system_error`, `network_error`, `timeout`, `unexpected_response`, `http_error_<status>` | no | As for `Login()`; `unexpected_response` also covers a success response with no file |
 | `file_write_failed` | no | The file could not be saved to `path`. The machine is activated, so calling again returns the same file for free |
 
@@ -388,6 +388,50 @@ client.MessageStatePath = "";
 
 With your own file the SDK writes nothing in the default folder; it creates the file, and its folder if it is missing. Without a file, a show-once message is delivered once per start.
 
+## Kill switch and sign out everywhere
+
+Two things you do in the dashboard reach a running copy of your app as a refusal that AuthForge signs:
+
+- **The kill switch** (the app's Settings, Danger zone; also the Developer API and the CLI) switches the app off for everyone who runs it, with an optional message of up to 200 characters for them. While it is on, every `Login()`, `ValidateLicense()`, renewal, check-in and `ActivateOffline()` fails with the code `kill_switch`.
+- **Sign out everywhere** on a license ends the sessions that were issued before it. Their next check-in or renewal fails with `signed_out`. The license stays active, and a new `Login()` works.
+
+```csharp
+var client = new AuthForgeClient(
+    appId: "YOUR_APP_ID",
+    appSecret: null,
+    publicKey: "YOUR_PUBLIC_KEY",
+    onFailure: (reason, ex) =>
+    {
+        if (ex is AuthForgeException { Code: "kill_switch" } killed)
+        {
+            // Your text from the dashboard, or null when you wrote none. Plain text.
+            ShowNotice(killed.KillSwitchMessage ?? "This app is not available at the moment.");
+            ShutDown(); // your decision: the SDK does not end the process
+            return;
+        }
+        if (ex is AuthForgeException { Code: "signed_out" })
+        {
+            ShowLogin(); // the license is still active
+            return;
+        }
+        // every other failure, as before
+    });
+```
+
+Both codes are definitive (`ex.IsFatal`): a check-in or a renewal that gets one clears the session before `onFailure` runs, and `IsAuthenticated()` is `false`. **The SDK does not close your app**, as with every other failure; only `ExitOnFailure = true` ends the process, and only where it did before: when there is no callback, or the callback throws. The failure is an `AuthForgeException` everywhere, also in the `onFailure` of a failed `Login()`, whose other server refusals are an `ArgumentException`. `ValidateLicense()` returns the code in `ErrorCode` and the exception, with `KillSwitchMessage`, in `Error`; `ActivateOffline()` throws it; `LastFailure.Exception` holds it after a failed `Login()` or background check. `ex.Message` is `kill_switch`, followed by a colon and your text when there is one. `KillSwitchMessage` is `null` when you wrote no text, and for every other code. For a check-in or a renewal the callback runs on the background thread, like every `heartbeat_failed`: in WPF or WinForms, use the dispatcher or `Invoke` to show the text.
+
+**When it arrives:**
+
+| Mode | The app learns of it |
+|---|---|
+| Default (grace period) | At the next `Login()`, or when the session is refreshed or renewed: at most one session lifetime later (24 hours by default, 1 hour to 7 days with `ttlSeconds`) |
+| Online check-ins (`onlineHeartbeat: true`) | At the next check-in: within one `heartbeatInterval` (15 minutes by default) |
+| Offline license file (`LoginFromFile()`) | Never: the app makes no request |
+
+**What the SDK checks.** It reports `kill_switch` and `signed_out` only from a refusal whose Ed25519 signature verifies with your public key and whose signed content names this app, this license, this device and the nonce of this very request. An answer that looks like one but does not pass (changed on the way, recorded from an earlier request or another device, or the bare code with no signature) is `unexpected_response`, a transient code: it is treated like a failed connection and ends no session. Other refusals (`revoked`, `app_disabled` for a paused app, ...) are not signed by the server yet and are taken as before.
+
+A renewal sends the session token it renews, so that a device that logged in after a sign-out keeps renewing. SDKs before 3.2.0 see the two refusals as `app_disabled` and `session_expired`.
+
 ## Billing
 
 - **One `Login()` or `ValidateLicense()` call = 1 credit** (one `/auth/validate` debit each).
@@ -425,14 +469,14 @@ A desktop app running 6h/day with online check-ins at a 15-minute interval burns
 
 If authentication fails, the SDK records the failure in `LastFailure` and calls your `onFailure` callback if one is provided. **It does not exit the process** (2.0.1 called `Environment.Exit(1)` when there was no callback): a failed `Login()` returns `false` and writes nothing; a background check that ends the session makes `IsAuthenticated()` false and, without a callback, writes `AuthForge: session ended (<code>)` to stderr; a transient background failure without a callback writes `AuthForge: background check failed (<code>); retrying next interval` and checking continues. Check `IsAuthenticated()` where your app needs a license. An `onFailure` that throws is ignored. `ExitOnFailure = true` restores 2.0.1 exactly: `Environment.Exit(1)` when a failure has no callback or the callback throws.
 
-A failed `Login()` calls `onFailure("login_failed", ex)` once and returns `false`; `LastFailure.Code` holds the code either way. A server rejection arrives as an `ArgumentException` whose message is the server error code (e.g. `invalid_key`; for an explained `rate_limited` the code followed by the explanation, see below; for `app_secret_required` the code followed by what to change, see [Without the app secret](#without-the-app-secret)); a response that fails verification arrives the same way with the message `signature_mismatch` (a bad signature, or a response signed for a different device or license, in which case `ex.InnerException.Message` says so); a network failure (after the retry) arrives as an `AuthForgeException` with `Code` `network_error` or `timeout`.
+A failed `Login()` calls `onFailure("login_failed", ex)` once and returns `false`; `LastFailure.Code` holds the code either way. A server rejection arrives as an `ArgumentException` whose message is the server error code (e.g. `invalid_key`; for an explained `rate_limited` the code followed by the explanation, see below; for `app_secret_required` the code followed by what to change, see [Without the app secret](#without-the-app-secret)); a response that fails verification arrives the same way with the message `signature_mismatch` (a bad signature, or a response signed for a different device or license, in which case `ex.InnerException.Message` says so); a network failure (after the retry) arrives as an `AuthForgeException` with `Code` `network_error` or `timeout`. A refusal that the server signed (the kill switch) arrives as an `AuthForgeException` too, with `Code` `kill_switch` and your text in `KillSwitchMessage`; see [Kill switch and sign out everywhere](#kill-switch-and-sign-out-everywhere).
 
 **`ValidateLicense()`** returns a result object instead; it does not invoke `onFailure` or exit for validate/network failures. `ErrorCode` is the server's error code or an SDK code; a request that got no complete answer is `network_error`, or `timeout` when the time ran out, and `Error.Message` says what the connection reported (`url_error: ...`). Up to 3.1.0 that text was in `ErrorCode` as well.
 
 **`SelfBan()`** throws instead: a server rejection as an `ArgumentException` whose message is the server error code, a network failure (after the retry) as an `AuthForgeException` with `Code` `network_error` or `timeout`. It never calls `onFailure` or `Environment.Exit`.
 
 Recognized server errors:
-`invalid_app`, `app_secret_required`, `invalid_key`, `expired`, `revoked`, `hwid_mismatch`, `no_credits`, `app_burn_cap_reached`, `blocked`, `rate_limited`, `replay_detected`, `app_disabled`, `session_expired`, `revoke_requires_session`, `bad_request`, `malformed_request`, `demo_quota_exceeded`, `server_error`, `system_error`, and for `ActivateOffline()` `offline_activation_disabled`, `offline_activation_requires_perpetual`, `offline_activation_requires_seats`, `offline_activation_limit_reached`. Codes added to the server later are passed through unchanged.
+`invalid_app`, `app_secret_required`, `invalid_key`, `expired`, `revoked`, `hwid_mismatch`, `no_credits`, `app_burn_cap_reached`, `blocked`, `rate_limited`, `replay_detected`, `app_disabled`, `session_expired`, `revoke_requires_session`, `bad_request`, `malformed_request`, `demo_quota_exceeded`, `server_error`, `system_error`, `kill_switch` and `signed_out` (only from a signed refusal: see [Kill switch and sign out everywhere](#kill-switch-and-sign-out-everywhere)), and for `ActivateOffline()` `offline_activation_disabled`, `offline_activation_requires_perpetual`, `offline_activation_requires_seats`, `offline_activation_limit_reached`. Codes added to the server later are passed through unchanged.
 
 Request retries are automatic inside the internal HTTP layer:
 - `rate_limited`, or HTTP 429 with no error code: retry after 2s, then 5s (max 3 attempts total). HTTP 429 with `no_credits`, `app_burn_cap_reached` or `demo_quota_exceeded` is not retried.
@@ -445,12 +489,12 @@ A `rate_limited` failure says which limit was hit when the server explains its a
 
 Background check failures reach `onFailure("heartbeat_failed", ex)`, where `ex` is an `AuthForgeException`:
 
-- `ex.Code`: the server's error code from the response body, whatever the HTTP status, or an SDK code: `network_error`, `timeout`, `http_error_<status>` (non-JSON error body), `invalid_json_response`, `unexpected_response`, `signature_mismatch`, `nonce_mismatch`, .... For server codes `ex.Message` equals the code, except that a `rate_limited` message can add the explanation described above and an `app_secret_required` message adds what to change (see [Without the app secret](#without-the-app-secret)); network failures keep the `url_error: ...` message.
+- `ex.Code`: the server's error code from the response body, whatever the HTTP status, or an SDK code: `network_error`, `timeout`, `http_error_<status>` (non-JSON error body), `invalid_json_response`, `unexpected_response`, `signature_mismatch`, `nonce_mismatch`, .... For server codes `ex.Message` equals the code, except that a `rate_limited` message can add the explanation described above, an `app_secret_required` message adds what to change (see [Without the app secret](#without-the-app-secret)) and a `kill_switch` message adds the text you wrote, which is also in `ex.KillSwitchMessage`; network failures keep the `url_error: ...` message.
 - `ex.IsTransient` / `ex.IsFatal`: the classification. `AuthForgeClient.IsTransientError(code)` is the same check, and `AuthForgeClient.DefinitiveErrorCodes` lists the fatal codes.
 
 | Kind | Codes | What the SDK does |
 |---|---|---|
-| Fatal | `revoked`, `expired`, `hwid_mismatch` (the HWID is no longer bound, for example after an HWID reset), `blocked` (HWID/IP blacklisted or not whitelisted), `session_expired` (with `AutoRenew` only once a renewal could not be made; without it also the grace period ending), `malformed_request`, `app_disabled`, `invalid_app`, `app_secret_required` (the app requires its app secret and the client has none), `signature_mismatch` | Clears the stored session (as `Logout()` does) and stops background checks **before** calling `onFailure`, so `IsAuthenticated()` is `false`. `onFailure` may call `Login()` again. |
+| Fatal | `revoked`, `expired`, `hwid_mismatch` (the HWID is no longer bound, for example after an HWID reset), `blocked` (HWID/IP blacklisted or not whitelisted), `session_expired` (with `AutoRenew` only once a renewal could not be made; without it also the grace period ending), `malformed_request`, `app_disabled`, `invalid_app`, `app_secret_required` (the app requires its app secret and the client has none), `signature_mismatch`, `kill_switch` and `signed_out` (see [Kill switch and sign out everywhere](#kill-switch-and-sign-out-everywhere)) | Clears the stored session (as `Logout()` does) and stops background checks **before** calling `onFailure`, so `IsAuthenticated()` is `false`. `onFailure` may call `Login()` again. |
 | Transient | Everything else: `network_error`, `timeout`, `rate_limited`, `system_error`, `server_error`, `no_credits`, `demo_quota_exceeded`, `app_burn_cap_reached`, `bad_request`, `invalid_key`, `http_error_<status>`, `unexpected_response`, unknown codes | Keeps the session and checks in again on the next `heartbeatInterval`. Once the session's lifetime is over, a transient failure renews the session (`AutoRenew`) and becomes a fatal `session_expired` only when that renewal fails too. |
 
 `DefinitiveErrorCodes` also contains the [self-serve offline activation](#self-serve-offline-activation) codes (`offline_activation_disabled`, `offline_activation_requires_perpetual`, `offline_activation_requires_seats`, `offline_activation_limit_reached`, `offline_file_rejected`). Only `ActivateOffline()` produces them, never a check-in.
@@ -567,7 +611,7 @@ For non-device identities (for example Telegram users), pass `hwidOverride` such
 
 ## Test Vectors
 
-The `test_vectors.json` file is shared across all SDKs and validates cross-language Ed25519 verification behavior. `offline_license_vectors.json` (generated from a fixed test seed in the Node SDK repo) is the cross-SDK conformance suite for `.authforge` offline license files: good files plus the `bad_signature`, wrong key, `wrong_app`, `expired`, `hwid_mismatch`, `unsupported_version` and `bad_armor` rejects. `self_serve_activation_vectors.json` is the cross-SDK conformance suite for `ActivateOffline()`: mocked `/auth/offline/activate` responses with the expected outcome, written file, error code and classification. `hwid_vectors.json` (generated by `authforge-node/generate_hwid_vectors.mjs`) is the cross-SDK conformance suite for HWID v2: the derivation, machine id normalization, and the `ioreg` / `reg.exe` output parsers (the SDK reads the registry directly; the `reg.exe` parser stays for the shared vectors). `session_scenario_vectors.json` (generated by `authforge-node/generate_session_scenario_vectors.mjs`) holds the cross-SDK session scenarios: login, background checks, lost responses, the clocks and renewal, which `SessionScenarioTests` runs against a local socket server. `app_messages_vectors.json` (from the AuthForge server's tests, copied unmodified into every SDK) holds signed answers and an offline file with messages and versions, and how versions compare.
+The `test_vectors.json` file is shared across all SDKs and validates cross-language Ed25519 verification behavior. `offline_license_vectors.json` (generated from a fixed test seed in the Node SDK repo) is the cross-SDK conformance suite for `.authforge` offline license files: good files plus the `bad_signature`, wrong key, `wrong_app`, `expired`, `hwid_mismatch`, `unsupported_version` and `bad_armor` rejects. `self_serve_activation_vectors.json` is the cross-SDK conformance suite for `ActivateOffline()`: mocked `/auth/offline/activate` responses with the expected outcome, written file, error code and classification. `hwid_vectors.json` (generated by `authforge-node/generate_hwid_vectors.mjs`) is the cross-SDK conformance suite for HWID v2: the derivation, machine id normalization, and the `ioreg` / `reg.exe` output parsers (the SDK reads the registry directly; the `reg.exe` parser stays for the shared vectors). `session_scenario_vectors.json` (generated by `authforge-node/generate_session_scenario_vectors.mjs`) holds the cross-SDK session scenarios: login, background checks, lost responses, the clocks, renewal and the signed refusals of the kill switch and of sign out everywhere, which `SessionScenarioTests` runs against a local socket server. `signed_failure_vectors.json` (from the AuthForge server's tests, copied unmodified into every SDK) holds signed refusals and the changed, replayed and unsigned answers that must not be taken for one. `app_messages_vectors.json` (from the AuthForge server's tests, copied unmodified into every SDK) holds signed answers and an offline file with messages and versions, and how versions compare.
 
 ## Requirements
 

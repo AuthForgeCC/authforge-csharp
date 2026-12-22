@@ -635,10 +635,11 @@ public class HeartbeatTests
         Assert.Equal(
             new[]
             {
-                "app_disabled", "app_secret_required", "blocked", "expired", "hwid_mismatch", "invalid_app", "malformed_request",
+                "app_disabled", "app_secret_required", "blocked", "expired", "hwid_mismatch", "invalid_app", "kill_switch",
+                "malformed_request",
                 "offline_activation_disabled", "offline_activation_limit_reached", "offline_activation_requires_perpetual",
                 "offline_activation_requires_seats", "offline_file_rejected",
-                "revoked", "session_expired", "signature_mismatch",
+                "revoked", "session_expired", "signature_mismatch", "signed_out",
             },
             AuthForgeClient.DefinitiveErrorCodes.OrderBy(c => c, StringComparer.Ordinal));
     }

@@ -64,16 +64,34 @@ namespace AuthForge
             "demo_quota_exceeded",
             "server_error",
             "system_error",
+            // Only inside a refusal the server signed: see SignedOnlyErrorCodes.
+            "kill_switch",
+            "signed_out",
             "offline_activation_disabled",
             "offline_activation_requires_perpetual",
             "offline_activation_requires_seats",
             "offline_activation_limit_reached",
             "offline_file_rejected",
         };
+        // The codes of the kill switch and of "sign out everywhere". The server sends them only
+        // inside a signed refusal, next to an unsigned code that older SDKs know (app_disabled,
+        // session_expired). They end a session, so this SDK takes them from a refusal it has
+        // verified and from nowhere else: as the unsigned error of an answer, or as the text of
+        // an exception, they are unexpected_response.
+        private static readonly HashSet<string> SignedOnlyErrorCodes = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "kill_switch",
+            "signed_out",
+        };
+        private const string KillSwitchCode = "kill_switch";
+        private const string UnexpectedResponseCode = "unexpected_response";
         private static readonly Regex ServerErrorCodeRegex = new Regex("^[a-z][a-z0-9_]{0,63}$", RegexOptions.CultureInvariant);
         // The same for the SDK's own checks of an answer, some of which name a field in its
         // spelling (missing_sessionToken).
         private static readonly Regex ResultCodeRegex = new Regex("^[a-z][A-Za-z0-9_]{0,63}\\z", RegexOptions.CultureInvariant);
+        // The code inside a signed refusal. It is matched as signed, without trimming, so the
+        // pattern ends in \z: $ also matches before a line break at the end of the text.
+        private static readonly Regex SignedErrorCodeRegex = new Regex("^[a-z][a-z0-9_]{0,63}\\z", RegexOptions.CultureInvariant);
         private static readonly string[] DefinitiveErrorCodeList =
         {
             "revoked",
@@ -86,6 +104,8 @@ namespace AuthForge
             "invalid_app",
             "app_secret_required",
             "signature_mismatch",
+            "kill_switch",
+            "signed_out",
             "offline_activation_disabled",
             "offline_activation_requires_perpetual",
             "offline_activation_requires_seats",
@@ -98,6 +118,9 @@ namespace AuthForge
         /// Codes that are an AuthForge verdict on the session or license. Every
         /// other code (network, timeout, <c>http_error_N</c>, <c>rate_limited</c>,
         /// <c>no_credits</c>, <c>unexpected_response</c>, unknown codes, ...) is transient.
+        /// <c>kill_switch</c> (the app's kill switch is on) and <c>signed_out</c> ("sign out
+        /// everywhere" for the license) are among them; the SDK reports these two only from a
+        /// refusal the server signed for the request it answers.
         /// </summary>
         public static IReadOnlyCollection<string> DefinitiveErrorCodes { get; } = Array.AsReadOnly(DefinitiveErrorCodeList);
 
@@ -188,6 +211,11 @@ namespace AuthForge
         /// Called with <c>("login_failed" | "heartbeat_failed" | "offline_login_failed", exception)</c>
         /// for every failure the client reports, after <see cref="LastFailure"/> is recorded.
         /// Optional: without it the client never exits unless <see cref="ExitOnFailure"/> is set.
+        /// When the app's kill switch is on, the exception is an <see cref="AuthForgeException"/>
+        /// with the code <c>kill_switch</c> and your text in
+        /// <see cref="AuthForgeException.KillSwitchMessage"/>; after "sign out everywhere" the
+        /// code is <c>signed_out</c>. At a background check both have ended the session before
+        /// the callback runs.
         /// </summary>
         public Action<string, Exception?>? OnFailure { get; }
         public int RequestTimeout { get; }
@@ -644,7 +672,11 @@ namespace AuthForge
 
         /// <summary>
         /// Performs the same <c>/auth/validate</c> request and Ed25519 verification as <see cref="Login"/>,
-        /// without updating client session state or starting the heartbeat thread.
+        /// without updating client session state or starting the heartbeat thread. While the app's
+        /// kill switch is on, the result's <see cref="ValidateLicenseResult.ErrorCode"/> is
+        /// <c>kill_switch</c> and its <see cref="ValidateLicenseResult.Error"/> is an
+        /// <see cref="AuthForgeException"/> with your text in
+        /// <see cref="AuthForgeException.KillSwitchMessage"/>.
         /// </summary>
         public ValidateLicenseResult ValidateLicense(string licenseKey)
         {
@@ -717,6 +749,11 @@ namespace AuthForge
                 return failure.Code;
             }
             var code = ex.Message.Split(':')[0];
+            if (SignedOnlyErrorCodes.Contains(code))
+            {
+                // Never read from a text: only FailureFrom reports these two, from a signed refusal.
+                return UnexpectedResponseCode;
+            }
             return ResultCodeRegex.IsMatch(code) ? code : "unknown_error";
         }
 
@@ -1029,6 +1066,7 @@ namespace AuthForge
         private TickFailure? Renew(int generation, bool reportTransient)
         {
             string? licenseKey;
+            string? sessionToken;
             lock (_lock)
             {
                 if (generation != _sessionGeneration)
@@ -1036,6 +1074,7 @@ namespace AuthForge
                     return null;
                 }
                 licenseKey = _licenseKey;
+                sessionToken = _sessionToken;
             }
 
             AuthForgeException error;
@@ -1050,6 +1089,13 @@ namespace AuthForge
                 body["licenseKey"] = licenseKey;
                 body["hwid"] = _hwid;
                 body["nonce"] = GenerateNonce();
+                // The session being renewed, expired or not, exactly as held. After "sign out
+                // everywhere" the server renews only for a device that shows a session issued
+                // since then; without it every later renewal would be refused.
+                if (!string.IsNullOrEmpty(sessionToken))
+                {
+                    body["sessionToken"] = sessionToken;
+                }
                 if (TtlSeconds.HasValue)
                 {
                     body["ttlSeconds"] = TtlSeconds.Value;
@@ -1060,8 +1106,9 @@ namespace AuthForge
                 if (!IsSuccessStatus(statusElement))
                 {
                     // Only {"status":"failed","error":"<code>"} is a verdict; a server without
-                    // the route (404) or a proxy page is transient.
-                    throw HeartbeatRejection(responseObj);
+                    // the route (404) or a proxy page is transient. The verdict is the code of
+                    // the refusal the server signed for this request, when it signed one.
+                    throw HeartbeatRejection(responseObj, licenseKey, _hwid, SentNonce(body));
                 }
                 ApplySignedResponse(responseObj, SentNonce(body), licenseKey!, SessionUpdate.Renewal, generation);
                 return null;
@@ -1133,6 +1180,11 @@ namespace AuthForge
                 return new AuthForgeException("network_error", message, ex);
             }
             var code = ServerErrorCodeRegex.IsMatch(prefix) ? prefix : "unknown_error";
+            if (SignedOnlyErrorCodes.Contains(code))
+            {
+                // Never read from a text: only FailureFrom reports these two, from a signed refusal.
+                code = UnexpectedResponseCode;
+            }
             return new AuthForgeException(code, message, ex);
         }
 
@@ -1188,7 +1240,8 @@ namespace AuthForge
             responseObj.TryGetValue("status", out var statusElement);
             if (!IsSuccessStatus(statusElement))
             {
-                throw HeartbeatRejection(responseObj);
+                // A signed refusal of a check-in names the session's license key.
+                throw HeartbeatRejection(responseObj, licenseKey, hwid, SentNonce(body));
             }
             // The check-in payload is signed with the session's hwid and licenseKey: a
             // response for another device or license is refused like a bad signature.
@@ -1198,9 +1251,15 @@ namespace AuthForge
         /// <summary>
         /// A failed heartbeat body is an AuthForge verdict only when it is
         /// <c>{"status":"failed","error":"&lt;code&gt;"}</c>; anything else is
-        /// <c>unexpected_response</c> (transient).
+        /// <c>unexpected_response</c> (transient). A verdict is then read by
+        /// <see cref="FailureFrom"/>, with the <paramref name="licenseKey"/>,
+        /// <paramref name="hwid"/> and <paramref name="nonce"/> of the request it answers.
         /// </summary>
-        private AuthForgeException HeartbeatRejection(Dictionary<string, JsonElement> responseObj)
+        private Exception HeartbeatRejection(
+            Dictionary<string, JsonElement> responseObj,
+            string? licenseKey,
+            string? hwid,
+            string? nonce)
         {
             responseObj.TryGetValue("status", out var statusElement);
             responseObj.TryGetValue("error", out var errorElement);
@@ -1210,11 +1269,236 @@ namespace AuthForge
                 && (errorElement.GetString() ?? string.Empty).Trim().Length > 0;
             if (wellFormed)
             {
-                return new AuthForgeException(ExtractServerError(responseObj), ServerErrorMessage(responseObj));
+                return FailureFrom(responseObj, licenseKey, hwid, nonce, plainUnsigned: false);
             }
             return new AuthForgeException(
-                "unexpected_response",
+                UnexpectedResponseCode,
                 $"unexpected_response: status={DescribeJson(statusElement)}, error={DescribeJson(errorElement)}");
+        }
+
+        /// <summary>What <see cref="ReadSignedFailure"/> found in a failed answer.</summary>
+        internal enum SignedFailureKind
+        {
+            /// <summary>The answer has no signed part: it is read as before 3.2.0.</summary>
+            Unsigned,
+            /// <summary>A refusal the server signed for this request.</summary>
+            Accepted,
+            /// <summary>A signed part that is not this request's refusal.</summary>
+            Rejected,
+        }
+
+        /// <summary>The result of <see cref="ReadSignedFailure"/>.</summary>
+        internal readonly struct SignedFailure
+        {
+            private SignedFailure(SignedFailureKind kind, string? code, string? message, string? reason)
+            {
+                Kind = kind;
+                Code = code;
+                Message = message;
+                Reason = reason;
+            }
+
+            public SignedFailureKind Kind { get; }
+
+            /// <summary>The signed code, when <see cref="Kind"/> is <c>Accepted</c>.</summary>
+            public string? Code { get; }
+
+            /// <summary>The signed <c>message</c> when it is a non-empty string; otherwise <c>null</c>.</summary>
+            public string? Message { get; }
+
+            /// <summary>Why the signed part was refused, when <see cref="Kind"/> is <c>Rejected</c>.</summary>
+            public string? Reason { get; }
+
+            public static SignedFailure Unsigned() => new SignedFailure(SignedFailureKind.Unsigned, null, null, null);
+
+            public static SignedFailure Accepted(string code, string? message) =>
+                new SignedFailure(SignedFailureKind.Accepted, code, message, null);
+
+            public static SignedFailure Rejected(string reason) =>
+                new SignedFailure(SignedFailureKind.Rejected, null, null, reason);
+        }
+
+        private const string RefusalIncomplete = "the refusal's signed part is incomplete";
+        private const string RefusalDoesNotVerify = "the refusal's signature does not verify";
+        private const string RefusalNotARefusal = "the signed payload is not a refusal";
+        private const string RefusalNotForThisRequest = "the signed refusal is not for this request";
+
+        /// <summary>
+        /// The failure of an answer whose unsigned <c>status</c> is not a success. The
+        /// <paramref name="licenseKey"/>, <paramref name="hwid"/> and <paramref name="nonce"/>
+        /// are what the answer has to be bound to: the ones this client sent in that request
+        /// (for a check-in, the license key of its session).
+        /// <list type="bullet">
+        /// <item>No signed part (no <c>payload</c>, no <c>signature</c>): the unsigned
+        /// <c>error</c>, as in every release before 3.2.0. The two codes that only a signed
+        /// refusal may carry (<c>kill_switch</c>, <c>signed_out</c>) are
+        /// <c>unexpected_response</c> here.</item>
+        /// <item>A signed part that verifies and is bound to this request: the code inside it,
+        /// and for the kill switch the seller's message
+        /// (<see cref="AuthForgeException.KillSwitchMessage"/>). The unsigned <c>error</c>
+        /// beside it is ignored.</item>
+        /// <item>A signed part that does not verify, or that was signed for another request,
+        /// device, license or app, or that is no refusal: <c>unexpected_response</c>, a
+        /// transient code. It is treated as an answer that got damaged on the way, so it ends
+        /// no session.</item>
+        /// </list>
+        /// With <paramref name="plainUnsigned"/> an unsigned refusal is an
+        /// <see cref="ArgumentException"/> whose message is the code, as <see cref="Login"/> and
+        /// <see cref="ValidateLicense"/> have always reported it; every other result is an
+        /// <see cref="AuthForgeException"/>.
+        /// </summary>
+        internal Exception FailureFrom(
+            Dictionary<string, JsonElement> responseObj,
+            string? licenseKey,
+            string? hwid,
+            string? nonce,
+            bool plainUnsigned)
+        {
+            var signed = ReadSignedFailure(responseObj, licenseKey, hwid, nonce);
+            if (signed.Kind == SignedFailureKind.Accepted)
+            {
+                var signedCode = signed.Code!;
+                // The message belongs to the kill switch alone.
+                return signedCode == KillSwitchCode && signed.Message is not null
+                    ? AuthForgeException.WithKillSwitchMessage(signedCode, signed.Message)
+                    : new AuthForgeException(signedCode);
+            }
+            if (signed.Kind == SignedFailureKind.Rejected)
+            {
+                return new AuthForgeException(UnexpectedResponseCode, $"{UnexpectedResponseCode}: {signed.Reason}");
+            }
+
+            var code = ExtractServerError(responseObj);
+            if (SignedOnlyErrorCodes.Contains(code))
+            {
+                return new AuthForgeException(
+                    UnexpectedResponseCode,
+                    $"{UnexpectedResponseCode}: {code} without a signed refusal");
+            }
+            var message = ServerErrorMessage(responseObj);
+            return plainUnsigned ? new ArgumentException(message) : new AuthForgeException(code, message);
+        }
+
+        /// <summary>
+        /// Reads the signed part of a refusal (the server's public-auth/signed-failure.ts; the
+        /// shared cases are in <c>signed_failure_vectors.json</c>). <c>Unsigned</c> when the
+        /// answer has none, <c>Accepted</c> with the signed code and message when it verifies
+        /// and is this request's, <c>Rejected</c> with a reason otherwise.
+        ///
+        /// Accepted means all of: <c>payload</c> and <c>signature</c> are non-empty strings; the
+        /// signature over the payload text verifies with one of this client's public keys; the
+        /// payload is a JSON object whose own <c>status</c> is exactly <c>failed</c> and whose
+        /// <c>error</c> is a code; its <c>appId</c>, <c>licenseKey</c> and <c>hwid</c> are strings
+        /// equal to this client's app ID and to the request's values; its <c>nonce</c> is the
+        /// request's (a request that sent none, <paramref name="nonce"/> <c>null</c>, accepts
+        /// only a payload that has no <c>nonce</c> member). Comparisons are exact: no trimming,
+        /// no case folding. Nothing is taken from a payload before its signature has verified.
+        /// </summary>
+        internal SignedFailure ReadSignedFailure(
+            Dictionary<string, JsonElement> responseObj,
+            string? licenseKey,
+            string? hwid,
+            string? nonce)
+        {
+            // Absent or JSON null counts as absent.
+            var hasPayload = responseObj.TryGetValue("payload", out var payloadElement)
+                && payloadElement.ValueKind != JsonValueKind.Null;
+            var hasSignature = responseObj.TryGetValue("signature", out var signatureElement)
+                && signatureElement.ValueKind != JsonValueKind.Null;
+            if (!hasPayload && !hasSignature)
+            {
+                return SignedFailure.Unsigned();
+            }
+            if (!hasPayload
+                || !hasSignature
+                || payloadElement.ValueKind != JsonValueKind.String
+                || signatureElement.ValueKind != JsonValueKind.String)
+            {
+                return SignedFailure.Rejected(RefusalIncomplete);
+            }
+
+            string payload;
+            string signature;
+            try
+            {
+                payload = payloadElement.GetString() ?? string.Empty;
+                signature = signatureElement.GetString() ?? string.Empty;
+            }
+            catch (InvalidOperationException)
+            {
+                // A string the JSON reader cannot turn into text (half a surrogate pair): there
+                // are no bytes a signature over it could cover.
+                return SignedFailure.Rejected(RefusalDoesNotVerify);
+            }
+            if (payload.Length == 0 || signature.Length == 0)
+            {
+                return SignedFailure.Rejected(RefusalIncomplete);
+            }
+
+            try
+            {
+                VerifySignature(payload, signature);
+            }
+            catch (Exception)
+            {
+                return SignedFailure.Rejected(RefusalDoesNotVerify);
+            }
+
+            // From here on the payload is the server's own text.
+            try
+            {
+                var signedPayload = DecodePayloadJson(payload);
+                if (!TrySignedString(signedPayload, "status", out var status)
+                    || !string.Equals(status, "failed", StringComparison.Ordinal)
+                    || !TrySignedString(signedPayload, "error", out var code)
+                    || !SignedErrorCodeRegex.IsMatch(code))
+                {
+                    return SignedFailure.Rejected(RefusalNotARefusal);
+                }
+
+                var nonceMatches = nonce is null
+                    ? !signedPayload.ContainsKey("nonce")
+                    : SignedStringEquals(signedPayload, "nonce", nonce);
+                if (!SignedStringEquals(signedPayload, "appId", AppId)
+                    || !SignedStringEquals(signedPayload, "licenseKey", licenseKey)
+                    || !SignedStringEquals(signedPayload, "hwid", hwid)
+                    || !nonceMatches)
+                {
+                    return SignedFailure.Rejected(RefusalNotForThisRequest);
+                }
+
+                var message = TrySignedString(signedPayload, "message", out var text) && text.Length > 0 ? text : null;
+                return SignedFailure.Accepted(code, message);
+            }
+            catch (Exception)
+            {
+                // Not base64, not JSON, not an object, or a string that cannot be read as text.
+                return SignedFailure.Rejected(RefusalNotARefusal);
+            }
+        }
+
+        /// <summary>The member <paramref name="field"/> of a signed payload when it is a JSON string.</summary>
+        private static bool TrySignedString(Dictionary<string, JsonElement> signedPayload, string field, out string value)
+        {
+            if (signedPayload.TryGetValue(field, out var element) && element.ValueKind == JsonValueKind.String)
+            {
+                value = element.GetString() ?? string.Empty;
+                return true;
+            }
+            value = string.Empty;
+            return false;
+        }
+
+        /// <summary>
+        /// True when the member <paramref name="field"/> of a signed payload is a JSON string
+        /// equal to <paramref name="sent"/>, character for character. A request value the
+        /// client does not have (<c>null</c>) matches nothing.
+        /// </summary>
+        private static bool SignedStringEquals(Dictionary<string, JsonElement> signedPayload, string field, string? sent)
+        {
+            return sent is not null
+                && TrySignedString(signedPayload, field, out var signedValue)
+                && string.Equals(signedValue, sent, StringComparison.Ordinal);
         }
 
         private static string DescribeJson(JsonElement element)
@@ -1299,7 +1583,9 @@ namespace AuthForge
             responseObj.TryGetValue("status", out var statusElement);
             if (!IsSuccessStatus(statusElement))
             {
-                throw new ArgumentException(ServerErrorMessage(responseObj));
+                // A refusal: the signed code when the server signed one for this request,
+                // otherwise the unsigned one, as an ArgumentException as before.
+                throw FailureFrom(responseObj, sentLicenseKey, sentHwid, expectedNonce, plainUnsigned: true);
             }
 
             var rawPayloadB64 = RequireStr(responseObj, "payload");
@@ -2238,7 +2524,7 @@ namespace AuthForge
             return text + new string('=', 4 - remainder);
         }
 
-        private void VerifySignature(string rawPayloadB64, string signature)
+        internal void VerifySignature(string rawPayloadB64, string signature)
         {
             byte[] signatureBytes;
             try
@@ -3125,6 +3411,8 @@ namespace AuthForge
         /// <summary>
         /// The exception behind <see cref="ErrorCode"/>. Its message can say more than the code, for
         /// example what the connection reported after a network failure (<c>url_error: ...</c>).
+        /// For <c>kill_switch</c> it is an <see cref="AuthForgeException"/> whose
+        /// <see cref="AuthForgeException.KillSwitchMessage"/> is the text you wrote in the dashboard.
         /// </summary>
         public Exception? Error { get; set; }
         public string? SessionToken { get; set; }

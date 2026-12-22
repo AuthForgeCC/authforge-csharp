@@ -33,6 +33,7 @@
     <None Include="..\self_serve_activation_vectors.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="..\hwid_vectors.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="..\session_scenario_vectors.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\signed_failure_vectors.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="..\app_messages_vectors.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

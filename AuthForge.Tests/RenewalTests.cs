@@ -101,7 +101,8 @@ public partial class RenewalTests
         Assert.Equal(LicenseKey, renew.Str("licenseKey"));
         Assert.Equal(Hwid, renew.Str("hwid"));
         Assert.Equal(7200, renew.Body["ttlSeconds"].GetInt32());
-        Assert.False(renew.Body.ContainsKey("sessionToken"));
+        // The session being renewed, still held after its lifetime ran out.
+        Assert.Equal("token-0", renew.Str("sessionToken"));
         Assert.NotEqual(api.Requests[0].Str("nonce"), renew.Str("nonce"));
 
         Assert.True(harness.Client.IsAuthenticated());
@@ -645,6 +646,13 @@ public partial class RenewalTests
     private static readonly string[] WithSecretFields = { "appId", "appSecret", "licenseKey", "hwid", "nonce" };
     private static readonly string[] CheckInFields = { "appId", "sessionToken", "nonce", "hwid" };
 
+    /// <summary>The fields of a renewal: those of a login, and after the nonce the session token it renews.</summary>
+    private static string[] RenewalFields(string[] loginFields, int? ttlSeconds)
+    {
+        var fields = loginFields.Append("sessionToken");
+        return (ttlSeconds is null ? fields : fields.Append("ttlSeconds")).ToArray();
+    }
+
     /// <summary>
     /// The five calls that can carry the app secret, and a check-in, against a server that
     /// admits everything: login, ValidateLicense, a check-in answered session_expired and
@@ -698,7 +706,8 @@ public partial class RenewalTests
         var withTtl = ttlSeconds is null ? KeyOnlyFields : KeyOnlyFields.Append("ttlSeconds").ToArray();
         Assert.Equal(withTtl, login.Keys);
         Assert.Equal(withTtl, validate.Keys);
-        Assert.Equal(withTtl, renew.Keys);
+        Assert.Equal(RenewalFields(KeyOnlyFields, ttlSeconds), renew.Keys);
+        Assert.Equal(checkIn.Str("sessionToken"), renew.Str("sessionToken"));
         Assert.Equal(KeyOnlyFields, activate.Keys);
         Assert.Equal(KeyOnlyFields.Concat(new[] { "revokeLicense", "blacklistHwid", "blacklistIp" }), selfBan.Keys);
         Assert.Equal(CheckInFields, checkIn.Keys);
@@ -727,7 +736,10 @@ public partial class RenewalTests
         var withTtl = ttlSeconds is null ? WithSecretFields : WithSecretFields.Append("ttlSeconds").ToArray();
         Assert.Equal(withTtl, login.Keys);
         Assert.Equal(withTtl, validate.Keys);
-        Assert.Equal(withTtl, renew.Keys);
+        Assert.Equal(RenewalFields(WithSecretFields, ttlSeconds), renew.Keys);
+        // The session being renewed: the one the check-in before it showed.
+        Assert.Equal(checkIn.Str("sessionToken"), renew.Str("sessionToken"));
+        Assert.False(string.IsNullOrEmpty(renew.Str("sessionToken")));
         Assert.Equal(WithSecretFields, activate.Keys);
         Assert.Equal(WithSecretFields.Concat(new[] { "revokeLicense", "blacklistHwid", "blacklistIp" }), selfBan.Keys);
         // A check-in never carried the secret.
@@ -746,7 +758,9 @@ public partial class RenewalTests
         var fields = ttlSeconds is null ? WithSecretFields : WithSecretFields.Append("ttlSeconds").ToArray();
         foreach (var request in new[] { login, validate, renew })
         {
-            Assert.Equal(fields.Append("appVersion"), request.Keys);
+            // A renewal also shows the session it renews.
+            var own = ReferenceEquals(request, renew) ? RenewalFields(WithSecretFields, ttlSeconds) : fields;
+            Assert.Equal(own.Append("appVersion"), request.Keys);
             Assert.Equal("2.4.1-beta.2+build.7", request.Str("appVersion"));
         }
         Assert.Equal(WithSecretFields.Append("appVersion"), activate.Keys);
@@ -869,7 +883,7 @@ public partial class RenewalTests
             ? new[] { "/auth/validate", "/auth/heartbeat", "/auth/renew" }
             : new[] { "/auth/validate", "/auth/renew" };
         Assert.Equal(expectedPaths, api.Paths);
-        Assert.Equal(KeyOnlyFields, api.Requests[^1].Keys);
+        Assert.Equal(RenewalFields(KeyOnlyFields, null), api.Requests[^1].Keys);
 
         var last = harness.Client.LastFailure!;
         Assert.Equal("heartbeat_failed", last.Reason);

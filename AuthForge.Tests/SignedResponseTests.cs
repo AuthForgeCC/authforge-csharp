@@ -17,7 +17,7 @@ namespace AuthForge.Tests;
 /// signed with a test-only key, so the shared vector files are not involved.
 /// </summary>
 [Collection(TestNonceCollection.Name)]
-public class SignedResponseTests
+public partial class SignedResponseTests
 {
     private const string LicenseKey = "AF-TEST-1111-2222";
     private static readonly Ed25519PrivateKeyParameters SigningKey =
@@ -496,45 +496,78 @@ public class SignedResponseTests
         return payload;
     }
 
+    private const string KillSwitchText = "This version has been withdrawn.";
+
     /// <summary>
-    /// The kill switch's signed refusal to this request, as the server writes it
-    /// (public-auth/signed-failure.ts). <paramref name="unsigned"/> changes the unsigned
-    /// fields of the answer, as someone between the app and the server can.
+    /// A refusal the server signed for this request, as the server writes it
+    /// (public-auth/signed-failure.ts): the kill switch's unless <paramref name="signedError"/>
+    /// names another code. The unsigned code beside it is the one older SDKs know
+    /// (<c>session_expired</c> for <c>signed_out</c>, otherwise <c>app_disabled</c>).
+    /// <paramref name="unsigned"/> changes the unsigned fields of the answer, as someone
+    /// between the app and the server can. <paramref name="edit"/> changes the payload before
+    /// it is signed, and <paramref name="key"/> signs it with another key: what only the
+    /// server, or someone with another key, can do. A <paramref name="message"/> of
+    /// <c>null</c> leaves the member out. The real server answers 403, or 401 for a sign-out;
+    /// give that as <paramref name="status"/>.
     /// </summary>
     private static (int Status, string Body) Refusal(
         RecordedRequest request,
         string licenseKey,
-        Action<Dictionary<string, object?>>? unsigned = null)
+        Action<Dictionary<string, object?>>? unsigned = null,
+        int status = 200,
+        string signedError = "kill_switch",
+        string? message = KillSwitchText,
+        Action<Dictionary<string, object?>>? edit = null,
+        Ed25519PrivateKeyParameters? key = null)
     {
         var payload = new Dictionary<string, object?>
         {
             ["status"] = "failed",
-            ["error"] = "kill_switch",
-            ["message"] = "This version has been withdrawn.",
-            ["appId"] = request.Body["appId"].GetString(),
-            ["licenseKey"] = licenseKey,
-            ["hwid"] = request.Body["hwid"].GetString(),
-            ["nonce"] = request.Body["nonce"].GetString(),
-            ["timestamp"] = "2026-12-15T12:00:00.000Z",
-            ["requestId"] = "00000000-0000-4000-8000-000000000001",
+            ["error"] = signedError,
         };
-        return Signed(payload, answer =>
+        if (message is not null)
         {
-            answer["status"] = "failed";
-            answer["error"] = "app_disabled";
-            unsigned?.Invoke(answer);
-        });
+            payload["message"] = message;
+        }
+        payload["appId"] = request.Body["appId"].GetString();
+        payload["licenseKey"] = licenseKey;
+        payload["hwid"] = request.Body["hwid"].GetString();
+        payload["nonce"] = request.Body["nonce"].GetString();
+        payload["timestamp"] = "2026-12-15T12:00:00.000Z";
+        payload["requestId"] = "00000000-0000-4000-8000-000000000001";
+        edit?.Invoke(payload);
+        return Signed(
+            payload,
+            answer =>
+            {
+                answer["status"] = "failed";
+                answer["error"] = signedError == "signed_out" ? "session_expired" : "app_disabled";
+                unsigned?.Invoke(answer);
+            },
+            status,
+            key);
     }
 
     private static (int Status, string Body) Signed(
         Dictionary<string, object?> payload,
-        Action<Dictionary<string, object?>>? unsigned = null)
+        Action<Dictionary<string, object?>>? unsigned = null,
+        int status = 200,
+        Ed25519PrivateKeyParameters? key = null)
     {
-        var payloadB64 = Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(payload));
+        return SignedText(Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(payload)), unsigned, status, key);
+    }
+
+    /// <summary>An answer whose payload is <paramref name="payloadB64"/> as given, signed.</summary>
+    private static (int Status, string Body) SignedText(
+        string payloadB64,
+        Action<Dictionary<string, object?>>? unsigned = null,
+        int status = 200,
+        Ed25519PrivateKeyParameters? key = null)
+    {
         // The signature covers the UTF-8 bytes of the base64 payload string.
         var message = Encoding.UTF8.GetBytes(payloadB64);
         var signer = new Ed25519Signer();
-        signer.Init(forSigning: true, SigningKey);
+        signer.Init(forSigning: true, key ?? SigningKey);
         signer.BlockUpdate(message, 0, message.Length);
         var answer = new Dictionary<string, object?>
         {
@@ -544,7 +577,7 @@ public class SignedResponseTests
             ["keyId"] = "signing-key-1",
         };
         unsigned?.Invoke(answer);
-        return (200, JsonSerializer.Serialize(answer));
+        return (status, JsonSerializer.Serialize(answer));
     }
 
     private static string CsprojVersion()
@@ -567,23 +600,33 @@ public class SignedResponseTests
         private readonly object _gate = new();
         private readonly List<(string Reason, Exception? Error)> _failures = new();
         private readonly List<int> _exits = new();
+        private readonly List<string> _warnings = new();
+        private double _clockOffset;
 
-        public Harness(string baseUrl, string? hwidOverride = "test-hwid")
+        public Harness(
+            string baseUrl,
+            string? hwidOverride = "test-hwid",
+            bool onlineHeartbeat = true,
+            bool withOnFailure = true,
+            string appId = "app-id",
+            string? publicKey = null)
         {
             Client = new AuthForgeClient(
-                "app-id",
+                appId,
                 "app-secret",
-                PublicKey,
-                onlineHeartbeat: true,
+                publicKey ?? PublicKey,
+                onlineHeartbeat: onlineHeartbeat,
                 heartbeatInterval: 3600,
                 apiBaseUrl: baseUrl,
-                onFailure: (reason, ex) =>
-                {
-                    lock (_gate)
+                onFailure: withOnFailure
+                    ? (reason, ex) =>
                     {
-                        _failures.Add((reason, ex));
+                        lock (_gate)
+                        {
+                            _failures.Add((reason, ex));
+                        }
                     }
-                },
+                    : null,
                 requestTimeout: 5,
                 hwidOverride: hwidOverride);
             Client.SleepFn = _ => { };
@@ -594,10 +637,27 @@ public class SignedResponseTests
                     _exits.Add(code);
                 }
             };
-            Client.WarnFn = _ => { };
+            Client.WarnFn = message =>
+            {
+                lock (_gate)
+                {
+                    _warnings.Add(message);
+                }
+            };
+            // The real clocks, moved forward by Advance.
+            var wallClock = Client.WallClock;
+            var monotonicClock = Client.MonotonicClock;
+            Client.WallClock = () => wallClock() + Volatile.Read(ref _clockOffset);
+            Client.MonotonicClock = () => monotonicClock() + Volatile.Read(ref _clockOffset);
         }
 
         public AuthForgeClient Client { get; }
+
+        /// <summary>Moves both of the client's clocks forward.</summary>
+        public void Advance(double seconds)
+        {
+            Volatile.Write(ref _clockOffset, Volatile.Read(ref _clockOffset) + seconds);
+        }
 
         public IReadOnlyList<(string Reason, Exception? Error)> Failures
         {
@@ -607,6 +667,11 @@ public class SignedResponseTests
         public IReadOnlyList<int> Exits
         {
             get { lock (_gate) { return _exits.ToList(); } }
+        }
+
+        public IReadOnlyList<string> Warnings
+        {
+            get { lock (_gate) { return _warnings.ToList(); } }
         }
 
         public void Dispose()

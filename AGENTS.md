@@ -145,17 +145,18 @@ Notes:
 - `replay_detected` comes from `/auth/validate` and `/auth/renew` (a renewal runs validate's checks), never from `/auth/heartbeat`. `rate_limited` can be returned by `/auth/validate`, `/auth/renew` (validate's limits) and `/auth/heartbeat` (heartbeat is license-limited at 6/min and has no app-layer IP limit).
 - `app_burn_cap_reached` means the app's configured credit burn cap is hit; `revoke_requires_session` means a pre-session self-ban tried to revoke a license (only session-authenticated self-ban can revoke).
 - `session_expired` from the background thread means the session's lifetime is over and (with `AutoRenew`) a renewal could not be made; call `Login` again to re-activate.
+- `kill_switch` (the app's owner switched the app off for its users) and `signed_out` ("sign out everywhere" on the license; a new `Login()` works) are reported only from a refusal the server signed for this very request. Both are definitive. They are always an `AuthForgeException`, also from `Login()`; `ex.KillSwitchMessage` is the owner's text for the app's users, or `null`. An answer that carries either code without a valid signature is `unexpected_response` (transient) and ends no session.
 - Retries: only `rate_limited` (or HTTP 429 with no error code) is retried, after 2s then 5s. `no_credits`, `app_burn_cap_reached` and `demo_quota_exceeded` (also HTTP 429) fail immediately. A request that got no HTTP response (refused, reset, closed, timeout) is retried once after 2s; any other HTTP response is final. Every attempt carries a fresh nonce.
 - `rate_limited` messages: when the server explains the limit, the exception's message is, for example, `rate_limited: this license was checked more than 20 times in the last minute; retry in 37 seconds` (an older server: the bare `rate_limited`). The code stays exactly `rate_limited` in `AuthForgeException.Code`, `LastFailure.Code` and `ValidateLicenseResult.ErrorCode`: branch on the code, never on `ex.Message`, and show the message. For the `ArgumentException` from `Login()` / `SelfBan()` the code is the part of the message before the first `:`. The text comes from the server's unsigned answer and is for display only: the SDK does not wait on it (the retries stay 2s then 5s), and an app should not either.
 - `app_secret_required` (HTTP 401): the app requires its app secret and the request carried none. It is definitive and never retried, and a renewal answered with it ends the session. The exception's message is `app_secret_required: this app requires its app secret and the request sent none. Give the client the app secret, or stop requiring it in the AuthForge dashboard: the app's Settings, General, App secret requirement`. The code stays exactly `app_secret_required` in `AuthForgeException.Code`, `LastFailure.Code` and `ValidateLicenseResult.ErrorCode`: branch on the code, never on `ex.Message`. For the `ArgumentException` from `Login()` / `SelfBan()` the code is the part of the message before the first `:`.
 
 ## Failure Handling
 
-Background check failures call `onFailure("heartbeat_failed", ex)` with `ex` an `AuthForgeException` (`Code`, `IsTransient`, `IsFatal`). For server codes `ex.Message == ex.Code`, except that a `rate_limited` message can add the server's explanation (`rate_limited: ...`) and an `app_secret_required` message adds what to change (`app_secret_required: ...`); network failures keep the `url_error: ...` message. `AuthForgeClient.IsTransientError(code)` and `AuthForgeClient.DefinitiveErrorCodes` expose the same classification.
+Background check failures call `onFailure("heartbeat_failed", ex)` with `ex` an `AuthForgeException` (`Code`, `IsTransient`, `IsFatal`). For server codes `ex.Message == ex.Code`, except that a `rate_limited` message can add the server's explanation (`rate_limited: ...`), an `app_secret_required` message adds what to change (`app_secret_required: ...`) and a `kill_switch` message adds the owner's text (`kill_switch: ...`, the text alone in `ex.KillSwitchMessage`); network failures keep the `url_error: ...` message. `AuthForgeClient.IsTransientError(code)` and `AuthForgeClient.DefinitiveErrorCodes` expose the same classification.
 
 | Kind | Codes | SDK behavior |
 |---|---|---|
-| Fatal | `revoked`, `expired`, `hwid_mismatch`, `blocked`, `session_expired`, `malformed_request`, `app_disabled`, `invalid_app`, `app_secret_required`, `signature_mismatch` | Clears the session (as `Logout()`) and stops background checks before `onFailure`; `IsAuthenticated()` is `false`. With `AutoRenew` a `session_expired` check-in answer is renewed first |
+| Fatal | `revoked`, `expired`, `hwid_mismatch`, `blocked`, `session_expired`, `malformed_request`, `app_disabled`, `invalid_app`, `app_secret_required`, `signature_mismatch`, `kill_switch`, `signed_out` | Clears the session (as `Logout()`) and stops background checks before `onFailure`; `IsAuthenticated()` is `false`. With `AutoRenew` a `session_expired` check-in answer is renewed first |
 | Transient | everything else: `network_error`, `timeout`, `rate_limited`, `system_error`, `server_error`, `no_credits`, `demo_quota_exceeded`, `app_burn_cap_reached`, `bad_request`, `invalid_key`, `http_error_<status>`, `unexpected_response`, unknown codes | Keeps the session and checks in again next interval; once the session's lifetime is over it renews (`AutoRenew`), and becomes fatal `session_expired` only if that fails |
 
 - `hwid_mismatch` on a check-in: this HWID is no longer bound to the license (for example after an HWID reset in the dashboard).
@@ -283,9 +284,26 @@ if (client.Login(licenseKey) && client.IsUpdateRequired() == true)
 
 `OnMessage` gets each message once per client, before the login call returns or from a background check. The SDK remembers delivered show-once messages in a file of its own in the user's data folder; `MessageStatePath` names another one, and `MessageStatePath = ""` writes none. `GetAppMessages()` lists all current ones. `IsUpdateRequired()` is `null` when the SDK cannot tell (no session, or `AppVersion` missing or not one to four whole numbers joined by dots); do not treat that as outdated.
 
+### Kill switch (only when asked)
+
+The app's owner can switch the app off for everyone in the dashboard, with a short message. The SDK reports it; the app decides what to do:
+
+```csharp
+onFailure: (reason, ex) =>
+{
+    if (ex is AuthForgeException { Code: "kill_switch" } killed)
+    {
+        ShowNotice(killed.KillSwitchMessage ?? "This app is not available at the moment."); // plain text
+        RequestShutdown(); // the SDK never ends the process for this
+    }
+}
+```
+
+It arrives at the next `Login()`, refresh or renewal in the default mode (at most one session lifetime later), and within one `heartbeatInterval` with `onlineHeartbeat: true`. An offline file never learns of it.
+
 ### Custom error handling
 
-Reasons passed to `onFailure` include `login_failed` and `heartbeat_failed`. For `login_failed`, a server rejection surfaces as `ArgumentException` whose message is the server error code (e.g. `invalid_key`); network and HTTP errors are `AuthForgeException` (`network_error`, `timeout`, `http_error_<status>`). A network failure is reported once, as `login_failed`, not also as `network_error`. For `heartbeat_failed` it is always an `AuthForgeException` (see [Failure Handling](#failure-handling)).
+Reasons passed to `onFailure` include `login_failed` and `heartbeat_failed`. For `login_failed`, a server rejection surfaces as `ArgumentException` whose message is the server error code (e.g. `invalid_key`); network and HTTP errors are `AuthForgeException` (`network_error`, `timeout`, `http_error_<status>`), and so is the kill switch (`kill_switch`). A network failure is reported once, as `login_failed`, not also as `network_error`. For `heartbeat_failed` it is always an `AuthForgeException` (see [Failure Handling](#failure-handling)).
 
 ```csharp
 onFailure: (reason, ex) =>
@@ -301,6 +319,8 @@ onFailure: (reason, ex) =>
 
 ## Do NOT
 
+- Do not render `ex.KillSwitchMessage` as HTML or Markdown, and do not exit before the user has seen it: it is plain text the app's owner wrote for them
+- Do not treat `unexpected_response` as the kill switch: an answer that claims `kill_switch` without a valid signature is a transient failure, and the SDK keeps the session
 - Do not render a message's `Title` or `Body` as HTML or Markdown: they are plain text
 - Do not end the app because of `IsUpdateRequired()` unless the user asks for that; the usual reading is a notice with a way to update
 - Do not add the app secret to a build whose app does not require it: pass `null` as `appSecret`; the app ID and the public key are not secrets, and the build then contains nothing secret. Ask the user whether their app requires the app secret (a new app does not; dashboard: the app's Settings, General, "App secret requirement") instead of guessing

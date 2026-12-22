@@ -47,7 +47,8 @@ namespace AuthForge
         /// (<c>offline_activation_disabled</c>, <c>offline_activation_requires_perpetual</c>,
         /// <c>offline_activation_requires_seats</c>, <c>offline_activation_limit_reached</c>,
         /// <c>hwid_mismatch</c> (no free seat), <c>invalid_key</c>, <c>revoked</c>,
-        /// <c>app_secret_required</c>, ...)
+        /// <c>app_secret_required</c>, <c>kill_switch</c> (with your text in
+        /// <see cref="AuthForgeException.KillSwitchMessage"/>), ...)
         /// or an SDK code (<c>offline_file_rejected</c>, <c>file_write_failed</c>,
         /// <c>unexpected_response</c>, <c>network_error</c>, <c>timeout</c>, ...).
         /// On failure nothing is written to <paramref name="path"/>, the client is
@@ -111,8 +112,10 @@ namespace AuthForge
             responseObj.TryGetValue("status", out var statusElement);
             if (!IsSuccessStatus(statusElement))
             {
-                // {"status":"failed","error":"<code>"} -> that code; anything else -> unexpected_response.
-                throw HeartbeatRejection(responseObj);
+                // {"status":"failed","error":"<code>"} -> that code, or the code of the refusal
+                // the server signed for this request (the kill switch); anything else ->
+                // unexpected_response.
+                throw HeartbeatRejection(responseObj, licenseKey, _hwid, SentNonce(body));
             }
 
             if (!responseObj.TryGetValue("file", out var fileElement)

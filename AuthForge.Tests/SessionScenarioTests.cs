@@ -35,7 +35,7 @@ public class SessionScenarioTests
     public void Vectors_HaveTheExpectedShape()
     {
         var root = Vectors.Value;
-        Assert.Equal(1, root.GetProperty("version").GetInt32());
+        Assert.Equal(2, root.GetProperty("version").GetInt32());
         Assert.Equal("ed25519", root.GetProperty("algorithm").GetString());
         var key = new Ed25519PrivateKeyParameters(Convert.FromBase64String(root.GetProperty("signingSeed").GetString()!), 0);
         Assert.Equal(root.GetProperty("publicKey").GetString(), Convert.ToBase64String(key.GeneratePublicKey().GetEncoded()));
@@ -48,6 +48,8 @@ public class SessionScenarioTests
                 "update_window",
                 "login_responses",
                 "no_app_secret",
+                "kill_switch_and_sign_out",
+                "kill_switch_in_the_default_mode",
             },
             ScenarioNames().Select(n => (string)n[0]));
     }
@@ -78,6 +80,8 @@ public class SessionScenarioTests
             serverWall: wall);
 
         var failures = new List<string>();
+        // The exception of the last failure the callback received during the step.
+        Exception? lastStepError = null;
         AuthForgeClient? client = null;
         client = new AuthForgeClient(
             appId,
@@ -86,12 +90,13 @@ public class SessionScenarioTests
             onlineHeartbeat: config.GetProperty("onlineHeartbeat").GetBoolean(),
             heartbeatInterval: config.GetProperty("heartbeatInterval").GetInt32(),
             apiBaseUrl: server.BaseUrl,
-            onFailure: (_, _) =>
+            onFailure: (_, error) =>
             {
                 // LastFailure is recorded before the callback runs: its code is this failure's.
                 lock (failures)
                 {
                     failures.Add(client!.LastFailure!.Code);
+                    lastStepError = error;
                 }
             });
         client.AutoRenew = config.GetProperty("autoRenew").GetBoolean();
@@ -117,6 +122,7 @@ public class SessionScenarioTests
                 lock (failures)
                 {
                     failures.Clear();
+                    lastStepError = null;
                 }
 
                 bool? loginResult = null;
@@ -246,6 +252,23 @@ public class SessionScenarioTests
                     Assert.True(
                         expectedFailures.EnumerateArray().Select(f => f.GetString()!).SequenceEqual(got),
                         $"{where}: expected failures [{string.Join(", ", expectedFailures.EnumerateArray())}], got [{string.Join(", ", got)}]");
+                }
+                if (expect.TryGetProperty("killSwitchMessage", out var killSwitchMessage))
+                {
+                    // null: the failure the step reported carries no kill switch message.
+                    var wanted = killSwitchMessage.ValueKind == JsonValueKind.Null ? null : killSwitchMessage.GetString();
+                    Exception? reported;
+                    lock (failures)
+                    {
+                        reported = lastStepError;
+                    }
+                    Assert.True(reported is AuthForgeException, $"{where}: the step reported no AuthForgeException ({reported?.GetType().Name ?? "nothing"})");
+                    var onCallback = ((AuthForgeException)reported!).KillSwitchMessage;
+                    Assert.True(wanted == onCallback, $"{where}: expected killSwitchMessage {wanted ?? "none"}, got {onCallback ?? "none"}");
+                    var last = client.LastFailure?.Exception;
+                    Assert.True(last is AuthForgeException, $"{where}: LastFailure holds no AuthForgeException ({last?.GetType().Name ?? "nothing"})");
+                    var onLastFailure = ((AuthForgeException)last!).KillSwitchMessage;
+                    Assert.True(wanted == onLastFailure, $"{where}: expected killSwitchMessage {wanted ?? "none"} in LastFailure, got {onLastFailure ?? "none"}");
                 }
             }
         }
@@ -413,6 +436,9 @@ public class SessionScenarioTests
                 case "error":
                     Write(stream, entry.Value.GetProperty("status").GetInt32(), Failed(entry.Value.GetProperty("error").GetString()!));
                     return;
+                case "refusal":
+                    Write(stream, entry.Value.GetProperty("status").GetInt32(), Refusal(request, entry.Value));
+                    return;
                 case "success":
                     Write(stream, 200, Success(request, entry.Value));
                     return;
@@ -469,18 +495,86 @@ public class SessionScenarioTests
                 _lastToken = token;
             }
 
-            var payloadB64 = Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(payload));
-            var message = Encoding.UTF8.GetBytes(payloadB64);
-            var signer = new Ed25519Signer();
-            signer.Init(forSigning: true, _key);
-            signer.BlockUpdate(message, 0, message.Length);
+            var payloadB64 = Encode(payload);
             return JsonSerializer.Serialize(new Dictionary<string, object?>
             {
                 ["status"] = "success",
                 ["payload"] = payloadB64,
-                ["signature"] = Convert.ToBase64String(signer.GenerateSignature()),
+                ["signature"] = Sign(payloadB64),
                 ["keyId"] = _keyId,
             });
+        }
+
+        /// <summary>
+        /// A refusal the server signed (response kind <c>refusal</c> of the conventions): the
+        /// unsigned <c>error</c> of the entry beside a signed payload that carries
+        /// <c>signedError</c>, bound to the request by its app, license key, hwid and nonce.
+        /// <c>forge: "message"</c> sends a payload whose message was changed after signing;
+        /// <c>forge: "nonce"</c> signs a payload for another request's nonce.
+        /// </summary>
+        private string Refusal(ScenarioRequest request, JsonElement entry)
+        {
+            var forge = entry.TryGetProperty("forge", out var forgeElement) ? forgeElement.GetString() : null;
+            if (forge is not null && forge != "message" && forge != "nonce")
+            {
+                throw new InvalidOperationException("unknown forge " + forge);
+            }
+
+            Dictionary<string, object?> payload;
+            lock (_gate)
+            {
+                // The members in the order of the conventions.
+                payload = new Dictionary<string, object?>
+                {
+                    ["status"] = "failed",
+                    ["error"] = entry.GetProperty("signedError").GetString(),
+                };
+                if (entry.TryGetProperty("message", out var message))
+                {
+                    payload["message"] = message.GetString();
+                }
+                payload["appId"] = _appId;
+                payload["licenseKey"] = _licenseKey;
+                payload["hwid"] = request.Body.TryGetValue("hwid", out var h) ? h.GetString() : null;
+                payload["nonce"] = forge == "nonce"
+                    ? "0123456789abcdeffedcba9876543210"
+                    : request.Body.TryGetValue("nonce", out var n) ? n.GetString() : null;
+                payload["timestamp"] = Iso(_serverWall);
+                payload["requestId"] = "scenario-refusal-" + (++_requestIds);
+            }
+
+            var payloadB64 = Encode(payload);
+            var signature = Sign(payloadB64);
+            if (forge == "message")
+            {
+                // Signed as it was; sent with another message and the signature of the original.
+                payload["message"] = "Install the update from attacker.example.";
+                payloadB64 = Encode(payload);
+            }
+            return JsonSerializer.Serialize(new Dictionary<string, object?>
+            {
+                ["status"] = "failed",
+                ["error"] = entry.GetProperty("error").GetString(),
+                ["payload"] = payloadB64,
+                ["signature"] = signature,
+                ["keyId"] = _keyId,
+            });
+        }
+
+        /// <summary>Standard base64 (with padding) of the payload's JSON.</summary>
+        private static string Encode(Dictionary<string, object?> payload)
+        {
+            return Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(payload));
+        }
+
+        /// <summary>Standard base64 of the Ed25519 signature over the UTF-8 bytes of the payload string.</summary>
+        private string Sign(string payloadB64)
+        {
+            var message = Encoding.UTF8.GetBytes(payloadB64);
+            var signer = new Ed25519Signer();
+            signer.Init(forSigning: true, _key);
+            signer.BlockUpdate(message, 0, message.Length);
+            return Convert.ToBase64String(signer.GenerateSignature());
         }
 
         private static string Failed(string code)

@@ -284,6 +284,93 @@ public class SignedResponseTests
         Assert.Empty(harness.Failures);
     }
 
+    // FIX-10 (AuthForge issue #221): a refusal the server signed is never a session, whatever
+    // the unsigned status beside it says.
+    [Theory]
+    [InlineData("status changed")]
+    [InlineData("error removed")]
+    // The case that logged in with the C++ SDK: the license key is the text sessionToken and
+    // the device ID has the form of a session token with an expiry of its own.
+    [InlineData("key sessionToken")]
+    [InlineData("key expiresIn")]
+    public void SignedRefusal_WithItsStatusChangedToSuccess_IsRefusedByValidateLicenseAndLogin(string scenario)
+    {
+        var tokenShaped = Convert.ToBase64String(Encoding.UTF8.GetBytes("{\"exp\":4102444800}")).TrimEnd('=') + ".x";
+        var (licenseKey, hwid) = scenario switch
+        {
+            "key sessionToken" => ("sessionToken", tokenShaped),
+            "key expiresIn" => ("expiresIn", "4102444800"),
+            _ => (LicenseKey, "test-hwid"),
+        };
+        using var api = new FakeApi(request => Refusal(request, licenseKey, answer =>
+        {
+            answer["status"] = "success";
+            if (scenario == "error removed")
+            {
+                answer.Remove("error");
+            }
+        }));
+        using var harness = new Harness(api.BaseUrl, hwid);
+
+        var result = harness.Client.ValidateLicense(licenseKey);
+        Assert.False(result.Valid);
+        Assert.Equal("unexpected_response", result.ErrorCode);
+        Assert.True(Assert.IsType<AuthForgeException>(result.Error).IsTransient);
+        Assert.Null(result.SessionToken);
+
+        Assert.False(harness.Client.Login(licenseKey));
+        var (reason, error) = Assert.Single(harness.Failures);
+        Assert.Equal("login_failed", reason);
+        var failure = Assert.IsType<AuthForgeException>(error);
+        Assert.Equal("unexpected_response", failure.Code);
+        Assert.True(failure.IsTransient);
+        Assert.False(harness.Client.IsAuthenticated());
+        Assert.Null(harness.Client.GetSessionKind());
+        Assert.Null(harness.Client.GetSessionData());
+        Assert.Empty(harness.Exits);
+        Assert.Equal(2, api.Requests.Count);
+        Assert.All(api.Requests, request =>
+        {
+            Assert.Equal("/auth/validate", request.Path);
+            Assert.Equal(licenseKey, request.Body["licenseKey"].GetString());
+            Assert.Equal(hwid, request.Body["hwid"].GetString());
+        });
+    }
+
+    [Theory]
+    [InlineData("/auth/heartbeat")]
+    [InlineData("/auth/renew")]
+    public void SignedRefusal_AsASuccess_ToACheckInOrARenewal_KeepsTheSessionItHas(string refusedPath)
+    {
+        using var api = new FakeApi(request =>
+        {
+            if (request.Path == "/auth/validate")
+            {
+                return Signed(ValidatePayload(request));
+            }
+            if (request.Path == refusedPath)
+            {
+                return Refusal(request, LicenseKey, answer => answer["status"] = "success");
+            }
+            // The check-in before the renewal.
+            return (401, JsonSerializer.Serialize(new Dictionary<string, object?> { ["status"] = "failed", ["error"] = "session_expired" }));
+        });
+        using var harness = new Harness(api.BaseUrl);
+
+        Assert.True(harness.Client.Login(LicenseKey));
+        Assert.True(harness.Client.HeartbeatTick());
+
+        Assert.Equal(refusedPath, api.Requests[^1].Path);
+        var (reason, error) = Assert.Single(harness.Failures);
+        Assert.Equal("heartbeat_failed", reason);
+        var failure = Assert.IsType<AuthForgeException>(error);
+        Assert.Equal("unexpected_response", failure.Code);
+        Assert.True(failure.IsTransient);
+        Assert.True(harness.Client.IsAuthenticated());
+        Assert.Equal("session.validate.token", harness.Client.GetSessionData()!["sessionToken"]!.ToString());
+        Assert.Empty(harness.Exits);
+    }
+
     [Fact]
     public void SelfBan_BlocksTheIpOnlyWhenAsked()
     {
@@ -409,7 +496,39 @@ public class SignedResponseTests
         return payload;
     }
 
-    private static (int Status, string Body) Signed(Dictionary<string, object?> payload)
+    /// <summary>
+    /// The kill switch's signed refusal to this request, as the server writes it
+    /// (public-auth/signed-failure.ts). <paramref name="unsigned"/> changes the unsigned
+    /// fields of the answer, as someone between the app and the server can.
+    /// </summary>
+    private static (int Status, string Body) Refusal(
+        RecordedRequest request,
+        string licenseKey,
+        Action<Dictionary<string, object?>>? unsigned = null)
+    {
+        var payload = new Dictionary<string, object?>
+        {
+            ["status"] = "failed",
+            ["error"] = "kill_switch",
+            ["message"] = "This version has been withdrawn.",
+            ["appId"] = request.Body["appId"].GetString(),
+            ["licenseKey"] = licenseKey,
+            ["hwid"] = request.Body["hwid"].GetString(),
+            ["nonce"] = request.Body["nonce"].GetString(),
+            ["timestamp"] = "2026-12-15T12:00:00.000Z",
+            ["requestId"] = "00000000-0000-4000-8000-000000000001",
+        };
+        return Signed(payload, answer =>
+        {
+            answer["status"] = "failed";
+            answer["error"] = "app_disabled";
+            unsigned?.Invoke(answer);
+        });
+    }
+
+    private static (int Status, string Body) Signed(
+        Dictionary<string, object?> payload,
+        Action<Dictionary<string, object?>>? unsigned = null)
     {
         var payloadB64 = Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(payload));
         // The signature covers the UTF-8 bytes of the base64 payload string.
@@ -417,14 +536,15 @@ public class SignedResponseTests
         var signer = new Ed25519Signer();
         signer.Init(forSigning: true, SigningKey);
         signer.BlockUpdate(message, 0, message.Length);
-        var body = JsonSerializer.Serialize(new Dictionary<string, object?>
+        var answer = new Dictionary<string, object?>
         {
             ["status"] = "success",
             ["payload"] = payloadB64,
             ["signature"] = Convert.ToBase64String(signer.GenerateSignature()),
             ["keyId"] = "signing-key-1",
-        });
-        return (200, body);
+        };
+        unsigned?.Invoke(answer);
+        return (200, JsonSerializer.Serialize(answer));
     }
 
     private static string CsprojVersion()

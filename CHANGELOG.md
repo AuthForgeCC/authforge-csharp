@@ -13,6 +13,7 @@
 
 - **`ValidateLicense()` returns the documented code on a network failure.** When the request got no complete answer from the server, `ValidateLicenseResult.ErrorCode` is now `network_error`, or `timeout` when the time ran out. Until now it held the exception's message (`url_error: <what the connection reported>`), so an app that compared the code with `network_error` or `timeout` never matched. The text is still in `Error.Message`. **Check this when upgrading** if your app looks for `url_error` in `ErrorCode`: compare with `network_error` and `timeout`, or read `Error.Message`. `Login()`, check-ins, renewals, `ActivateOffline()` and `SelfBan()` already reported these codes and are unchanged.
 - `ErrorCode` is never a sentence: a failure without a code of its own is `unknown_error`, as `LastFailure.Code` is after `Login()`. Every other code is the same as before.
+- **A refusal that the server signed is never a session.** A refusal such as the kill switch's says `"status":"failed"` inside its signed payload. `Login()`, `ValidateLicense()`, a renewal and a check-in now refuse such a payload with `unexpected_response`, whatever the unsigned `status` beside the payload says: that one can be changed on the way. Such an answer was already refused, with `missing_sessionToken`, because it holds no session token; the refusal no longer rests on that. `unexpected_response` is a transient code, so a check-in or a renewal that gets such an answer keeps the session it has.
 
 ## 3.1.0
 

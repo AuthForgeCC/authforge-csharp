@@ -28,10 +28,13 @@ public partial class RenewalTests
         DateTimeOffset.Parse(iso, CultureInfo.InvariantCulture).ToUnixTimeMilliseconds() / 1000.0;
 
     /// <summary>A client of the vectors' app whose requests are answered with <paramref name="cases"/>, in order.</summary>
-    private static void WithVectorClient(string[] cases, Action<AuthForgeClient, FakeClock> run)
+    private static void WithVectorClient(string[] cases, Action<AuthForgeClient, FakeClock> run) =>
+        WithVectorClient(r => MessageCase(cases[r.Index]).GetProperty("response").GetRawText(), run);
+
+    private static void WithVectorClient(Func<RecordedRequest, string> answer, Action<AuthForgeClient, FakeClock> run)
     {
         var clock = new FakeClock { Wall = UnixSeconds(MessageVectors.GetProperty("serverNow").GetString()!) };
-        using var api = new FakeApi(r => (200, MessageCase(cases[r.Index]).GetProperty("response").GetRawText()));
+        using var api = new FakeApi(r => (200, answer(r)));
         var client = new AuthForgeClient(
             "test-app",
             null,
@@ -101,6 +104,9 @@ public partial class RenewalTests
                 clock.Wall = UnixSeconds(clientNow.GetString()!);
             }
             var expect = c.GetProperty("expect");
+            var delivered = (checkIn ? MessageCase("validate_with_messages_and_versions") : c)
+                .GetProperty("expect").GetProperty("appMessages").EnumerateArray().Select(m => m.GetProperty("id").GetString());
+            Assert.Equal(delivered, received);
             var current = expect.TryGetProperty("currentIds", out var ids)
                 ? ids.EnumerateArray().Select(e => e.GetString()).ToList()
                 : null;
@@ -109,6 +115,20 @@ public partial class RenewalTests
             Assert.Equal(JsonSerializer.Serialize(expected), AsSent(client.GetAppMessages()));
             Assert.Equal(expect.GetProperty("minAppVersion").GetString(), client.GetMinAppVersion());
             Assert.Equal(expect.GetProperty("latestAppVersion").GetString(), client.GetLatestAppVersion());
+        });
+    }
+
+    [Fact]
+    public void MessagesOfAnActivatedFile_AreDelivered()
+    {
+        var c = MessageCase("offline_file_with_messages");
+        var answer = JsonSerializer.Serialize(new { status = "success", file = c.GetProperty("file").GetString() });
+        WithVectorClient(_ => answer, (client, _) =>
+        {
+            var received = new List<AppMessage>();
+            client.OnMessage = received.Add;
+            Assert.True(client.ActivateOffline(VectorKey));
+            Assert.Equal(JsonSerializer.Serialize(c.GetProperty("expect").GetProperty("appMessages")), AsSent(received));
         });
     }
 
@@ -235,6 +255,44 @@ public partial class RenewalTests
         Assert.Equal(new[] { "msg_1", "msg_2", "msg_2", "msg_2" }, app.Received);
         Assert.Equal("{\"shownMessages\":[\"msg_1\"]}\n", File.ReadAllText(app.StatePath));
         Assert.Equal(new[] { app.StatePath }, Directory.GetFiles(Path.GetDirectoryName(app.StatePath)!));
+    }
+
+    [Fact]
+    public void AStateFileAnotherCopyIsWriting_IsTriedAgain()
+    {
+        using var app = new MessageApp();
+        foreach (var error in new Exception[] { new IOException("in use"), new UnauthorizedAccessException("in use") })
+        {
+            var client = app.Start().Client;
+            var calls = 0;
+            Assert.Equal("read", client.TryMessageState(() => ++calls < 5 ? throw error : "read"));
+            Assert.Equal(5, calls);
+            Assert.Same(error, Record.Exception(() => client.TryMessageState<string>(() => { calls++; throw error; })));
+            Assert.Equal(10, calls);
+        }
+        var foreign = 0;
+        Assert.Throws<InvalidDataException>(() => app.Start().Client.TryMessageState<string>(() =>
+        {
+            foreign++;
+            throw new InvalidDataException("not an AuthForge message state file");
+        }));
+        Assert.Equal(1, foreign);
+    }
+
+    /// <summary>JsonElement.GetString throws for text with half a surrogate pair.</summary>
+    [Fact]
+    public void TextWithHalfASurrogatePair_IsLeftOutAndTheLoginGoesOn()
+    {
+        using var app = new MessageApp();
+        app.Send(
+            new { id = "msg_3", title = "x half-pair", body = "b", severity = "info" },
+            new { id = "msg_4", title = "t", body = "x half-pair", severity = "info" },
+            Each);
+        var harness = app.Login();
+        Assert.Equal(new[] { "msg_4", "msg_2" }, app.Received);
+        Assert.Equal(string.Empty, harness.Client.GetAppMessages()[0].Body);
+        Assert.True(harness.Client.HeartbeatTick());
+        Assert.True(harness.Client.IsAuthenticated());
     }
 
     [Fact]

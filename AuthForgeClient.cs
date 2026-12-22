@@ -2661,11 +2661,21 @@ namespace AuthForge
         private static readonly Regex AppVersionRegex =
             new Regex(@"^[0-9]{1,9}(\.[0-9]{1,9}){0,3}\z", RegexOptions.CultureInvariant);
 
-        /// <summary>A non-empty JSON string, or <c>null</c>.</summary>
+        /// <summary>
+        /// A non-empty JSON string, or <c>null</c>. Text with half a surrogate pair is not
+        /// text: <see cref="JsonElement.GetString"/> throws for it.
+        /// </summary>
         private static string? JsonText(JsonElement? element)
         {
-            var text = element?.ValueKind == JsonValueKind.String ? element.Value.GetString() : null;
-            return string.IsNullOrEmpty(text) ? null : text;
+            try
+            {
+                var text = element?.ValueKind == JsonValueKind.String ? element.Value.GetString() : null;
+                return string.IsNullOrEmpty(text) ? null : text;
+            }
+            catch (InvalidOperationException)
+            {
+                return null;
+            }
         }
 
         private static string? JsonText(JsonElement parent, string field) =>
@@ -2765,7 +2775,7 @@ namespace AuthForge
                 {
                     try
                     {
-                        if (ReadMessageState(statePath!).Contains(id))
+                        if (TryMessageState(() => ReadMessageState(statePath!)).Contains(id))
                         {
                             continue;
                         }
@@ -2789,7 +2799,11 @@ namespace AuthForge
                 {
                     try
                     {
-                        RecordShownMessage(statePath!, id);
+                        TryMessageState(() =>
+                        {
+                            RecordShownMessage(statePath!, id);
+                            return true;
+                        });
                     }
                     catch (Exception ex)
                     {
@@ -2797,6 +2811,27 @@ namespace AuthForge
                     }
                 }
             }
+        }
+
+        /// <summary>
+        /// Reads or writes the state file. Windows refuses access to a file that another copy of
+        /// the app is replacing, so a failure is tried again for a tenth of a second; no longer
+        /// once the file was reported unusable.
+        /// </summary>
+        internal T TryMessageState<T>(Func<T> action)
+        {
+            for (var left = _messageStateWarned ? 0 : 4; left > 0; left--)
+            {
+                try
+                {
+                    return action();
+                }
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+                {
+                    Thread.Sleep(25);
+                }
+            }
+            return action();
         }
 
         /// <summary>Says once that show-once messages cannot be remembered.</summary>
@@ -2869,20 +2904,26 @@ namespace AuthForge
         }
 
         /// <summary>
-        /// Adds an id to the message state file. It is read again first, because another client
-        /// or another copy of the app may have written to it, and replaced with one rename.
+        /// Adds an id to the message state file. It is read again before and after, because
+        /// another client or another copy of the app may be writing to it too.
         /// </summary>
         private static void RecordShownMessage(string path, string id)
         {
             lock (MessageStateLock)
             {
-                var shown = ReadMessageState(path);
-                shown.RemoveAll(entry => entry == id);
-                shown.Add(id);
-                shown.RemoveRange(0, Math.Max(0, shown.Count - MessageStateLimit));
-                ReplaceFile(
-                    path,
-                    JsonSerializer.Serialize(new Dictionary<string, List<string>> { ["shownMessages"] = shown }) + "\n");
+                for (var i = 0; i < 3; i++)
+                {
+                    var shown = ReadMessageState(path);
+                    if (shown.Contains(id))
+                    {
+                        return;
+                    }
+                    shown.Add(id);
+                    shown.RemoveRange(0, Math.Max(0, shown.Count - MessageStateLimit));
+                    ReplaceFile(
+                        path,
+                        JsonSerializer.Serialize(new Dictionary<string, List<string>> { ["shownMessages"] = shown }) + "\n");
+                }
             }
         }
 

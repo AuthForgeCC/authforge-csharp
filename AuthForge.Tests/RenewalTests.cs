@@ -956,7 +956,9 @@ public partial class RenewalTests
             ["licenseKey"] = LicenseKey,
         };
         mutate?.Invoke(payload);
-        var payloadB64 = Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(payload));
+        // "half-pair" stands for half a surrogate pair, which the serializer does not write.
+        var json = JsonSerializer.Serialize(payload).Replace("half-pair", "\\ud83d");
+        var payloadB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(json));
         var message = Encoding.UTF8.GetBytes(payloadB64);
         var signer = new Ed25519Signer();
         signer.Init(forSigning: true, SigningKey);

@@ -119,8 +119,9 @@ public class ClientTests
             Assert.StartsWith("/auth/validate ", sent, StringComparison.Ordinal);
             using var doc = JsonDocument.Parse(sent.Substring("/auth/validate ".Length));
             Assert.Equal(
-                new[] { "appId", "licenseKey", "hwid", "nonce" },
+                new[] { "appId", "licenseKey", "hwid", "nonce", "hwidSource" },
                 doc.RootElement.EnumerateObject().Select(p => p.Name));
+            Assert.Equal("override", doc.RootElement.GetProperty("hwidSource").GetString());
             Assert.Equal("XXXX-XXXX-XXXX-XXXX", doc.RootElement.GetProperty("licenseKey").GetString());
         }
         finally
@@ -239,7 +240,9 @@ public class ClientTests
                 "app-secret",
                 publicKey,
                 heartbeatInterval: 3600,
-                apiBaseUrl: prefix.TrimEnd('/'));
+                apiBaseUrl: prefix.TrimEnd('/'),
+                // Not about the HWID: the test must also run where the machine has none (a container).
+                hwidOverride: "test-hwid");
             var result = client.ValidateLicense("license-key");
             Assert.True(result.Valid);
             Assert.False(client.IsAuthenticated());
@@ -286,7 +289,8 @@ public class ClientTests
                 "app-secret",
                 TestPublicKey,
                 heartbeatInterval: 3600,
-                apiBaseUrl: prefix.TrimEnd('/'));
+                apiBaseUrl: prefix.TrimEnd('/'),
+                hwidOverride: "test-hwid");
             var result = client.ValidateLicense("bad");
             Assert.False(result.Valid);
             Assert.Equal("invalid_key", result.ErrorCode);

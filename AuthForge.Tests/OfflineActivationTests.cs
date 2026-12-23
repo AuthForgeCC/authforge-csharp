@@ -18,7 +18,8 @@ namespace AuthForge.Tests;
 public class OfflineActivationTests
 {
     private static readonly Regex NonceRegex = new("^[0-9a-f]{32}$");
-    private static readonly string[] ExpectedBodyFields = { "appId", "appSecret", "licenseKey", "hwid", "nonce" };
+    // The vector client uses the HWID override, so hwidSource is "override" and nothing else of the report is sent.
+    private static readonly string[] ExpectedBodyFields = { "appId", "appSecret", "licenseKey", "hwid", "nonce", "hwidSource" };
 
     private static readonly Lazy<JsonDocument> VectorDocument = new(() =>
         JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "self_serve_activation_vectors.json"))));
@@ -332,9 +333,19 @@ public class OfflineActivationTests
     [Fact]
     public void Sends_The_Same_Hwid_As_Login()
     {
-        // No override: both requests must carry the derived HWID.
+        // No override: both requests must carry the derived HWID. The OS machine id is a
+        // pretend one, so that the test also runs on a machine that has none (a container).
         using var server = ScriptedServer.Respond((401, "{\"status\":\"failed\",\"error\":\"invalid_key\"}"));
-        var harness = new Harness(server.BaseUrl, hwidOverride: null);
+        AuthForgeClient.MachineIdReaderForTests = _ => AuthForgeClient.MachineIdRead.Ok("3f2504e0-4f89-11d3-9a0c-0305e82c3301");
+        Harness harness;
+        try
+        {
+            harness = new Harness(server.BaseUrl, hwidOverride: null);
+        }
+        finally
+        {
+            AuthForgeClient.MachineIdReaderForTests = null;
+        }
 
         Assert.False(harness.Client.Login(Cfg("licenseKey")));
         Assert.Throws<AuthForgeException>(() => harness.Client.ActivateOffline(Cfg("licenseKey")));

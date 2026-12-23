@@ -113,7 +113,7 @@ Properties:
 | `OnMessage` | `Action<AppMessage>?` (get/set) | `null` | Receives each new message you wrote to your users in the dashboard. See [Remote messages](#remote-messages-and-the-minimum-version). |
 | `MessageStatePath` | string? (get/set) | `null` | The file in which the SDK remembers which show-once messages were delivered. By default one file per app in the user's own data folder; `MessageStatePath = ""` writes no file, and such a message then comes once per start. |
 | `LastFailure` | `AuthForgeFailure?` (get) | `null` | The last reported failure: `Reason` (`login_failed`, `heartbeat_failed`, `offline_login_failed`), `Code` (`invalid_key`, `network_error`, `session_expired`, ...) and `Exception`. Recorded before `onFailure` runs, with or without one; a successful `Login()`, `LoginFromFile()` or `ActivateOffline()` clears it, `Logout()` does not. |
-| `HwidSource` | string (get) | | Where the HWID came from: `machine-id`, `legacy` (the fallback fingerprint, see [Hardware ID](#hardware-id)) or `override` (`hwidOverride`). |
+| `HwidSource` | string (get) | | Where the HWID came from: `machine-id`, `legacy` (the fallback fingerprint, see [Hardware ID](#hardware-id)) or `override` (`hwidOverride`). `unavailable` on a machine without a usable device ID: every call that needs the HWID then fails with `hwid_override_required` (see [Hardware ID](#hardware-id)). |
 
 ### Identity-based binding example (Telegram/Discord)
 
@@ -296,7 +296,7 @@ If you set `onFailure`, `LoginFromFile()` still reports a file that does not ver
 What `ActivateOffline(string licenseKey, string? path = null)` does:
 
 - **It is an online call.** It sends `appSecret` when the client has one; an app that requires its app secret refuses the call without it (`app_secret_required`, see [Without the app secret](#without-the-app-secret)). Air-gapped builds never need the secret.
-- Sends `appId`, `licenseKey`, the same `hwid` that `Login()` sends (including `hwidOverride`) and a fresh `nonce` (and `appSecret` and `appVersion` when the client has them), with the same retry policy as `Login()`.
+- Sends `appId`, `licenseKey`, the same `hwid` that `Login()` sends (including `hwidOverride`) and a fresh `nonce` (and `appSecret` and `appVersion` when the client has them, and where the HWID came from, see [Hardware ID](#hardware-id)), with the same retry policy as `Login()`.
 - **Verifies the returned file before writing anything**: signature against your public key(s), app id, and this machine's HWID. A file that fails is refused with `offline_file_rejected`; the verifier's reason (`bad_signature`, `wrong_app`, `hwid_mismatch`, ...) is in `ex.Message`.
 - When `path` is set, writes the file byte-for-byte and atomically (temp file in the same directory, then rename), creating parent directories. On any failure an existing file at `path` is left untouched. With `path` omitted, nothing is written and only the session starts.
 - On success, returns `true` and leaves the client exactly as `LoginFromFile()` would: offline session, variables, `GetOfflineLicense()`, no background thread.
@@ -453,7 +453,7 @@ A desktop app running 6h/day with online check-ins at a 15-minute interval burns
 | `VerifyLicenseFile(string pathOrText, DateTimeOffset? now = null)` | `VerifyLicenseFileResult` | Verifies a `.authforge` file with this client's app id / keys / HWID without changing state |
 | `GetOfflineLicense()` | `OfflineLicense?` | Metadata of the offline file in use (`Jti`, `ExpiresAt`, `HwidPolicy`, …) |
 | `GetSessionKind()` | `SessionKind?` | `SessionKind.Online`, `SessionKind.Offline`, or `null` when logged out |
-| `GetHwid()` | `string` | The HWID this client sends (or `hwidOverride`); customers share it to receive a bound file |
+| `GetHwid()` | `string` | The HWID this client sends (or `hwidOverride`); customers share it to receive a bound file. Empty on a machine without a usable device ID (`HwidSource` is `unavailable`) |
 | `CreateActivationRequest(ActivationRequestOptions? options = null)` | `string` | Unsigned `.authforge-request` for this machine. No network, no secret. Hostname omitted unless `IncludeMachineName` |
 | `Logout()` | `void` | Stops the background thread and clears all session/auth state |
 | `IsAuthenticated()` | `bool` | True while the session is valid: an online session within its lifetime (see [Session renewal](#session-renewal)) or an offline file before its `expiresAt`. A pure query: it never ends the session or sends a request |
@@ -498,6 +498,8 @@ Background check failures reach `onFailure("heartbeat_failed", ex)`, where `ex` 
 | Transient | Everything else: `network_error`, `timeout`, `rate_limited`, `system_error`, `server_error`, `no_credits`, `demo_quota_exceeded`, `app_burn_cap_reached`, `bad_request`, `invalid_key`, `http_error_<status>`, `unexpected_response`, unknown codes | Keeps the session and checks in again on the next `heartbeatInterval`. Once the session's lifetime is over, a transient failure renews the session (`AutoRenew`) and becomes a fatal `session_expired` only when that renewal fails too. |
 
 `DefinitiveErrorCodes` also contains the [self-serve offline activation](#self-serve-offline-activation) codes (`offline_activation_disabled`, `offline_activation_requires_perpetual`, `offline_activation_requires_seats`, `offline_activation_limit_reached`, `offline_file_rejected`). Only `ActivateOffline()` produces them, never a check-in.
+
+`DefinitiveErrorCodes` also contains `hwid_override_required`, a code of the SDK itself: this machine has no usable device ID and the client has no `hwidOverride` (see [Hardware ID](#hardware-id)). No request is sent, so the server never answers it and a check-in never reports it.
 
 `unexpected_response` means a failed check-in body was not a well-formed AuthForge verdict (`{"status":"failed","error":"<code>"}`), for example a proxy or captive portal answering instead of AuthForge; the message includes the raw `status` and `error` values.
 
@@ -601,7 +603,21 @@ where `machineId` is the operating system's own machine id, trimmed and lowercas
 
 These ids survive network changes, renames, disk usage and USB devices. Including the app id means two different apps on the same machine get unrelated HWIDs. Every AuthForge SDK computes the same value for the same app id and machine; `hwid_vectors.json` pins this.
 
-If no valid OS id can be read (for example a container without `/etc/machine-id`), the SDK falls back to `legacy:<the pre-2.0 fingerprint of MAC, CPU and disk serial>` as the machine id, writes `AuthForge: could not read the OS machine id (<reason>); using the legacy fingerprint as the HWID` to stderr once at construction, and `HwidSource` is `legacy`. That fingerprint changes with network adapters and disks, so a device on it can lose its seat; prefer `hwidOverride` with an identifier you control where the OS id is missing.
+**When the OS id cannot be read.** A client that could not read it at construction decides nothing then. The first call that needs the HWID (`Login()`, `ValidateLicense()`, `GetHwid()`, `HwidSource`, `CreateActivationRequest()`, `VerifyLicenseFile()`, `LoginFromFile()`, `ActivateOffline()`, `SelfBan()`) reads it once more (on macOS one more run of `ioreg` with 5 s) and uses the OS id when that read works: a slow start at logon no longer gives a computer a second HWID. Only when that read fails too does the SDK fall back to `legacy:<the pre-2.0 fingerprint of MAC, CPU and disk serial>` as the machine id. It then writes `AuthForge: could not read the OS machine id (<reason>); using the legacy fingerprint as the HWID` to stderr once, and `HwidSource` is `legacy`. Once decided, the HWID stays the same for the life of the client. That fingerprint changes with network adapters and disks, so a device on it can lose its seat; prefer `hwidOverride` with an identifier you control where the OS id is missing.
+
+**A machine without a usable device ID: `hwid_override_required`.** When the OS id cannot be read and the fallback fingerprint has neither a network address (none was found, or only a loopback interface's zeros) nor a disk serial (`lsblk`, `wmic` or `system_profiler` printed nothing or could not be run), all that is left of it is the processor count and the architecture: the same HWID on every such machine. That is the case in a Linux container without `/etc/machine-id`, where every container with the same number of cores used to send one HWID and so shared one seat. The SDK no longer sends that HWID. `HwidSource` is `unavailable`, `GetHwid()` is empty, one line on stderr says why, and no request is sent:
+
+| Call | On such a machine |
+|---|---|
+| `Login()` | Returns `false`; `LastFailure.Code` is `hwid_override_required`, and `onFailure("login_failed", ex)` gets an `AuthForgeException` with that code |
+| `ValidateLicense()` | `Valid` is `false`, `ErrorCode` is `hwid_override_required` |
+| `ActivateOffline()`, `SelfBan()`, `CreateActivationRequest()` | Throw an `AuthForgeException` with the code `hwid_override_required` |
+| `VerifyLicenseFile()` | A file for any device verifies as before; a file bound to devices is `hwid_mismatch` |
+| `LoginFromFile()` | A file for any device logs in as before; a file bound to devices fails with `offline_login_failed` and the code `hwid_override_required` |
+
+The fix is in your app: pass `hwidOverride` with an identifier you control for each instance (a container or pod name you assign, a customer or seat id), or give the machine an id (do not bake one into an image). The code is definitive (`IsFatal`): a retry cannot help. A machine whose fingerprint has a network address or a disk serial is not affected and keeps the HWID it had.
+
+**What the SDK reports about the HWID.** `Login()`, `ValidateLicense()`, a renewal and `ActivateOffline()` send, next to the HWID, where it came from: `hwidSource` (`machine-id`, `legacy` or `override`), and with it `hwidRead` (`first`, `retry` or `late`: which read gave the OS id) or `hwidFallbackReason` and `hwidFallbackAddress` (why the SDK fell back, as one word of a fixed list such as `timeout` or `no-file`, and whether the fingerprint has a network address: `found` or `none`). No text, path or address is sent. AuthForge records these words in the app's auth log, where the dashboard shows a device on a fallback ID, and decides nothing from them. A check-in and `SelfBan()` do not send them.
 
 ### Cloned machines and images
 

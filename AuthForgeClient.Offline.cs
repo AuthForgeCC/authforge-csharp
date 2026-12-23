@@ -43,9 +43,13 @@ namespace AuthForge
         /// <summary>
         /// The HWID this client sends to AuthForge (or <c>hwidOverride</c>).
         /// Customers on air-gapped machines report this value to the operator so
-        /// an offline <c>.authforge</c> file can be bound to it.
+        /// an offline <c>.authforge</c> file can be bound to it. When the OS machine id
+        /// could not be read at construction, the first call that needs the HWID (this one
+        /// included) reads it once more, which can take up to 5 s on macOS, before the SDK
+        /// falls back to the legacy fingerprint. Empty on a machine without a usable device
+        /// ID (<see cref="HwidSource"/> is then <c>"unavailable"</c>): pass <c>hwidOverride</c>.
         /// </summary>
-        public string GetHwid() => _hwid;
+        public string GetHwid() => SettleHwid().Hwid;
 
         /// <summary>
         /// Optional fields for <see cref="CreateActivationRequest"/>.
@@ -186,6 +190,8 @@ namespace AuthForge
         /// Build an activation request (<c>.authforge-request</c>) for this machine.
         /// No network, no session, no app secret. <c>machineName</c> is omitted
         /// unless <see cref="ActivationRequestOptions.IncludeMachineName"/> is true.
+        /// Throws an <see cref="AuthForgeException"/> with the code
+        /// <c>hwid_override_required</c> on a machine without a usable device ID.
         /// </summary>
         public string CreateActivationRequest(ActivationRequestOptions? options = null)
         {
@@ -199,7 +205,7 @@ namespace AuthForge
             string? os = opts.OmitOs ? null : (string.IsNullOrEmpty(opts.Os) ? DetectOsLabel() : opts.Os);
             string? sdk = opts.OmitSdk ? null : (string.IsNullOrEmpty(opts.Sdk) ? ActivationRequestSdkTag : opts.Sdk);
             string? licenseKey = opts.LicenseKey ?? _licenseKey;
-            return FormatActivationRequest(AppId, _hwid, createdAt!, machineName, os, sdk, licenseKey);
+            return FormatActivationRequest(AppId, RequireHwid(), createdAt!, machineName, os, sdk, licenseKey);
         }
 
         /// <summary>
@@ -231,10 +237,18 @@ namespace AuthForge
                 return false;
             }
 
-            var result = VerifyLicenseFile(text, AppId, PublicKeys, _hwid, WallNow());
+            // On a machine without a usable device ID the local HWID is empty: a file bound
+            // to devices cannot match it, a file for any device is accepted as before.
+            var hwidState = SettleHwid();
+            var result = VerifyLicenseFile(text, AppId, PublicKeys, hwidState.Hwid, WallNow());
             if (!result.Ok)
             {
                 var code = result.Error ?? "unknown_error";
+                if (code == "hwid_mismatch" && hwidState.Unusable is not null)
+                {
+                    FailSoft("offline_login_failed", HwidOverrideRequiredCode, HwidOverrideRequired(hwidState));
+                    return false;
+                }
                 FailSoft("offline_login_failed", code, new ArgumentException(code));
                 return false;
             }
@@ -261,7 +275,8 @@ namespace AuthForge
                 return VerifyLicenseFileResult.Failure("read_error: " + ex.Message);
             }
 
-            return VerifyLicenseFile(text, AppId, PublicKeys, _hwid, now);
+            // Empty on a machine without a usable device ID: a bound file is hwid_mismatch.
+            return VerifyLicenseFile(text, AppId, PublicKeys, SettleHwid().Hwid, now);
         }
 
         /// <summary>Details of the offline file the client authenticated with, or <c>null</c>.</summary>

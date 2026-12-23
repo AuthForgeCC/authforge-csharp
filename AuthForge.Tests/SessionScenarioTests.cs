@@ -98,7 +98,11 @@ public class SessionScenarioTests
                     failures.Add(client!.LastFailure!.Code);
                     lastStepError = error;
                 }
-            });
+            },
+            // The scenarios are about sessions, not about where the HWID comes from, and they
+            // must also run on a machine that has no usable device ID (a container without
+            // /etc/machine-id), where a client without an override sends nothing.
+            hwidOverride: "scenario-hwid");
         client.AutoRenew = config.GetProperty("autoRenew").GetBoolean();
         client.HeartbeatThreadEnabled = false;
         client.WallClock = () => wall;
@@ -106,6 +110,7 @@ public class SessionScenarioTests
         client.SleepFn = _ => { };
 
         string? scenarioHwid = null;
+        string? scenarioHwidSource = null;
         var seenNonces = new HashSet<string>(StringComparer.Ordinal);
         var stepNumber = 0;
         try
@@ -175,6 +180,12 @@ public class SessionScenarioTests
                             case "$hwid":
                                 Assert.NotNull(scenarioHwid);
                                 Assert.Equal(scenarioHwid, actual.GetString());
+                                break;
+                            case "$hwidSource":
+                                // One of the three words, and the same in every request of the scenario.
+                                Assert.Contains(actual.GetString(), AuthForgeClient.HwidReportSources);
+                                scenarioHwidSource ??= actual.GetString();
+                                Assert.Equal(scenarioHwidSource, actual.GetString());
                                 break;
                             case "$nonce":
                                 var nonce = actual.ValueKind == JsonValueKind.String ? actual.GetString()! : string.Empty;

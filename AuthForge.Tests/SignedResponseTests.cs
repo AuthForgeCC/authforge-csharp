@@ -126,7 +126,19 @@ public partial class SignedResponseTests
     public void Validate_AcceptsResponseForItsOwnHwidAndLicenseKey(string? hwidOverride)
     {
         using var api = new FakeApi(request => Signed(ValidatePayload(request)));
-        using var harness = new Harness(api.BaseUrl, hwidOverride);
+        // Without an override the HWID is derived from the OS machine id: a pretend one, so
+        // that the test also runs on a machine that has none (a container).
+        AuthForgeClient.MachineIdReaderForTests = _ => AuthForgeClient.MachineIdRead.Ok("3f2504e0-4f89-11d3-9a0c-0305e82c3301");
+        Harness harness;
+        try
+        {
+            harness = new Harness(api.BaseUrl, hwidOverride);
+        }
+        finally
+        {
+            AuthForgeClient.MachineIdReaderForTests = null;
+        }
+        using var disposeHarness = harness;
 
         Assert.True(harness.Client.ValidateLicense(LicenseKey).Valid);
         Assert.True(harness.Client.Login(LicenseKey));

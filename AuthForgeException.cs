@@ -20,6 +20,9 @@ namespace AuthForge
     /// <c>kill_switch: </c> followed by that text, and <see cref="KillSwitchMessage"/> holds the
     /// text alone. <c>kill_switch</c> and <c>signed_out</c> ("sign out everywhere"; definitive)
     /// are reported only from a refusal the server signed for the request it answers.
+    /// A <c>hwid_override_required</c> failure (definitive) comes from the SDK alone, before any
+    /// request: the machine has no usable device ID (see <see cref="AuthForgeClient.HwidSource"/>)
+    /// and the client was given no <c>hwidOverride</c>; its message says why.
     /// </summary>
     public sealed class AuthForgeException : Exception
     {

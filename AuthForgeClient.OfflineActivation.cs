@@ -50,7 +50,8 @@ namespace AuthForge
         /// <c>app_secret_required</c>, <c>kill_switch</c> (with your text in
         /// <see cref="AuthForgeException.KillSwitchMessage"/>), ...)
         /// or an SDK code (<c>offline_file_rejected</c>, <c>file_write_failed</c>,
-        /// <c>unexpected_response</c>, <c>network_error</c>, <c>timeout</c>, ...).
+        /// <c>unexpected_response</c>, <c>network_error</c>, <c>timeout</c>, ..., and
+        /// <c>hwid_override_required</c> on a machine without a usable device ID, before any request).
         /// On failure nothing is written to <paramref name="path"/>, the client is
         /// not authenticated (an existing session is left as it was), and neither <see cref="OnFailure"/> nor
         /// <see cref="Environment.Exit"/> is called.
@@ -92,9 +93,12 @@ namespace AuthForge
         {
             var body = BodyWithAppSecret();
             body["licenseKey"] = licenseKey;
-            body["hwid"] = _hwid;
+            // Throws hwid_override_required, before any request, on a machine without a usable device ID.
+            var hwid = RequireHwid();
+            body["hwid"] = hwid;
             body["nonce"] = GenerateNonce();
             AddAppVersion(body);
+            AddHwidReport(body);
 
             Dictionary<string, JsonElement> responseObj;
             try
@@ -115,7 +119,7 @@ namespace AuthForge
                 // {"status":"failed","error":"<code>"} -> that code, or the code of the refusal
                 // the server signed for this request (the kill switch); anything else ->
                 // unexpected_response.
-                throw HeartbeatRejection(responseObj, licenseKey, _hwid, SentNonce(body));
+                throw HeartbeatRejection(responseObj, licenseKey, hwid, SentNonce(body));
             }
 
             if (!responseObj.TryGetValue("file", out var fileElement)
@@ -131,7 +135,7 @@ namespace AuthForge
             // The server's hwid_mismatch means "no free seat"; a file that fails
             // local checks is always offline_file_rejected, with the verifier's
             // reason in the message.
-            var verified = VerifyLicenseFile(file, AppId, PublicKeys, _hwid, WallNow());
+            var verified = VerifyLicenseFile(file, AppId, PublicKeys, hwid, WallNow());
             if (!verified.Ok)
             {
                 var reason = verified.Error ?? "unknown_error";

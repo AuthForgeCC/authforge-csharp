@@ -646,6 +646,12 @@ public partial class RenewalTests
     private static readonly string[] WithSecretFields = { "appId", "appSecret", "licenseKey", "hwid", "nonce" };
     private static readonly string[] CheckInFields = { "appId", "sessionToken", "nonce", "hwid" };
 
+    /// <summary>
+    /// The fields of a call that reports where its HWID came from: the report comes last.
+    /// The clients here use the HWID override, so it is <c>hwidSource</c> alone.
+    /// </summary>
+    private static string[] Reported(IEnumerable<string> fields) => fields.Append("hwidSource").ToArray();
+
     /// <summary>The fields of a renewal: those of a login, and after the nonce the session token it renews.</summary>
     private static string[] RenewalFields(string[] loginFields, int? ttlSeconds)
     {
@@ -659,7 +665,8 @@ public partial class RenewalTests
     /// the renewal after it, SelfBan before a session, and ActivateOffline (answered
     /// invalid_key; only its request matters here). Returns the six requests in that order.
     /// </summary>
-    private static IReadOnlyList<RecordedRequest> RunTheCalls(string? appSecret, int? ttlSeconds = null, string? appVersion = null)
+    private static IReadOnlyList<RecordedRequest> RunTheCalls(
+        string? appSecret, int? ttlSeconds = null, string? appVersion = null, string? hwidOverride = Hwid)
     {
         var clock = new FakeClock();
         using var api = new FakeApi(r => r.Path switch
@@ -669,7 +676,8 @@ public partial class RenewalTests
             "/auth/offline/activate" => Failed(401, "invalid_key"),
             _ => Session(r, clock.Wall),
         });
-        using var harness = new Harness(api.BaseUrl, clock, onlineHeartbeat: true, ttlSeconds: ttlSeconds, appSecret: appSecret);
+        using var harness = new Harness(
+            api.BaseUrl, clock, onlineHeartbeat: true, ttlSeconds: ttlSeconds, appSecret: appSecret, hwidOverride: hwidOverride);
         Assert.Null(harness.Client.AppVersion);
         harness.Client.AppVersion = appVersion;
 
@@ -704,11 +712,11 @@ public partial class RenewalTests
         // The raw JSON keys: a field sent empty or null would be among them.
         Assert.All(requests, r => Assert.DoesNotContain("appSecret", r.Keys));
         var withTtl = ttlSeconds is null ? KeyOnlyFields : KeyOnlyFields.Append("ttlSeconds").ToArray();
-        Assert.Equal(withTtl, login.Keys);
-        Assert.Equal(withTtl, validate.Keys);
-        Assert.Equal(RenewalFields(KeyOnlyFields, ttlSeconds), renew.Keys);
+        Assert.Equal(Reported(withTtl), login.Keys);
+        Assert.Equal(Reported(withTtl), validate.Keys);
+        Assert.Equal(Reported(RenewalFields(KeyOnlyFields, ttlSeconds)), renew.Keys);
         Assert.Equal(checkIn.Str("sessionToken"), renew.Str("sessionToken"));
-        Assert.Equal(KeyOnlyFields, activate.Keys);
+        Assert.Equal(Reported(KeyOnlyFields), activate.Keys);
         Assert.Equal(KeyOnlyFields.Concat(new[] { "revokeLicense", "blacklistHwid", "blacklistIp" }), selfBan.Keys);
         Assert.Equal(CheckInFields, checkIn.Keys);
         foreach (var request in new[] { login, validate, renew, selfBan, activate })
@@ -717,6 +725,10 @@ public partial class RenewalTests
             Assert.Equal(LicenseKey, request.Str("licenseKey"));
             Assert.Equal(Hwid, request.Str("hwid"));
             Assert.False(string.IsNullOrEmpty(request.Str("nonce")));
+        }
+        foreach (var request in new[] { login, validate, renew, activate })
+        {
+            Assert.Equal("override", request.Str("hwidSource"));
         }
     }
 
@@ -734,13 +746,13 @@ public partial class RenewalTests
             Assert.Equal(AppSecret, request.Str("appSecret"));
         }
         var withTtl = ttlSeconds is null ? WithSecretFields : WithSecretFields.Append("ttlSeconds").ToArray();
-        Assert.Equal(withTtl, login.Keys);
-        Assert.Equal(withTtl, validate.Keys);
-        Assert.Equal(RenewalFields(WithSecretFields, ttlSeconds), renew.Keys);
+        Assert.Equal(Reported(withTtl), login.Keys);
+        Assert.Equal(Reported(withTtl), validate.Keys);
+        Assert.Equal(Reported(RenewalFields(WithSecretFields, ttlSeconds)), renew.Keys);
         // The session being renewed: the one the check-in before it showed.
         Assert.Equal(checkIn.Str("sessionToken"), renew.Str("sessionToken"));
         Assert.False(string.IsNullOrEmpty(renew.Str("sessionToken")));
-        Assert.Equal(WithSecretFields, activate.Keys);
+        Assert.Equal(Reported(WithSecretFields), activate.Keys);
         Assert.Equal(WithSecretFields.Concat(new[] { "revokeLicense", "blacklistHwid", "blacklistIp" }), selfBan.Keys);
         // A check-in never carried the secret.
         Assert.Equal(CheckInFields, checkIn.Keys);
@@ -749,7 +761,7 @@ public partial class RenewalTests
     [Theory]
     [InlineData(null)]
     [InlineData(7200)]
-    public void AppVersion_IsTheLastFieldOfTheCallsThatCarryIt(int? ttlSeconds)
+    public void AppVersion_IsTheLastFieldBeforeTheHwidReport_OfTheCallsThatCarryIt(int? ttlSeconds)
     {
         var requests = RunTheCalls(AppSecret, ttlSeconds, "  2.4.1-beta.2+build.7 ");
         var (login, validate, checkIn, renew, selfBan, activate) =
@@ -760,10 +772,10 @@ public partial class RenewalTests
         {
             // A renewal also shows the session it renews.
             var own = ReferenceEquals(request, renew) ? RenewalFields(WithSecretFields, ttlSeconds) : fields;
-            Assert.Equal(own.Append("appVersion"), request.Keys);
+            Assert.Equal(Reported(own.Append("appVersion")), request.Keys);
             Assert.Equal("2.4.1-beta.2+build.7", request.Str("appVersion"));
         }
-        Assert.Equal(WithSecretFields.Append("appVersion"), activate.Keys);
+        Assert.Equal(Reported(WithSecretFields.Append("appVersion")), activate.Keys);
         Assert.Equal("2.4.1-beta.2+build.7", activate.Str("appVersion"));
         // A check-in and a self-ban do not carry it.
         Assert.Equal(CheckInFields, checkIn.Keys);
@@ -883,7 +895,7 @@ public partial class RenewalTests
             ? new[] { "/auth/validate", "/auth/heartbeat", "/auth/renew" }
             : new[] { "/auth/validate", "/auth/renew" };
         Assert.Equal(expectedPaths, api.Paths);
-        Assert.Equal(RenewalFields(KeyOnlyFields, null), api.Requests[^1].Keys);
+        Assert.Equal(Reported(RenewalFields(KeyOnlyFields, null)), api.Requests[^1].Keys);
 
         var last = harness.Client.LastFailure!;
         Assert.Equal("heartbeat_failed", last.Reason);
@@ -1022,7 +1034,8 @@ public partial class RenewalTests
             bool autoRenew = true,
             bool withOnFailure = true,
             int? ttlSeconds = null,
-            string? appSecret = AppSecret)
+            string? appSecret = AppSecret,
+            string? hwidOverride = Hwid)
         {
             Client = new AuthForgeClient(
                 AppId,
@@ -1042,7 +1055,7 @@ public partial class RenewalTests
                     : null,
                 requestTimeout: 5,
                 ttlSeconds: ttlSeconds,
-                hwidOverride: Hwid);
+                hwidOverride: hwidOverride);
             Client.AutoRenew = autoRenew;
             Client.HeartbeatThreadEnabled = false;
             Client.WallClock = () => clock.Wall;

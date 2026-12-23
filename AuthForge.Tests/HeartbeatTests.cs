@@ -635,7 +635,8 @@ public class HeartbeatTests
         Assert.Equal(
             new[]
             {
-                "app_disabled", "app_secret_required", "blocked", "expired", "hwid_mismatch", "invalid_app", "kill_switch",
+                "app_disabled", "app_secret_required", "blocked", "expired", "hwid_mismatch", "hwid_override_required", "invalid_app",
+                "kill_switch",
                 "malformed_request",
                 "offline_activation_disabled", "offline_activation_limit_reached", "offline_activation_requires_perpetual",
                 "offline_activation_requires_seats", "offline_file_rejected",

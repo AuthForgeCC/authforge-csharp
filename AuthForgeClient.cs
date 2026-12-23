@@ -72,6 +72,8 @@ namespace AuthForge
             "offline_activation_requires_seats",
             "offline_activation_limit_reached",
             "offline_file_rejected",
+            // SDK code: see HwidOverrideRequiredCode.
+            "hwid_override_required",
         };
         // The codes of the kill switch and of "sign out everywhere". The server sends them only
         // inside a signed refusal, next to an unsigned code that older SDKs know (app_disabled,
@@ -111,6 +113,7 @@ namespace AuthForge
             "offline_activation_requires_seats",
             "offline_activation_limit_reached",
             "offline_file_rejected",
+            "hwid_override_required",
         };
         private static readonly HashSet<string> DefinitiveErrorCodeSet = new HashSet<string>(DefinitiveErrorCodeList, StringComparer.Ordinal);
 
@@ -160,12 +163,43 @@ namespace AuthForge
         // Ids handed to OnMessage by this client, and whether the state file's failure was reported.
         private readonly HashSet<string> _deliveredMessageIds = new HashSet<string>(StringComparer.Ordinal);
         private bool _messageStateWarned;
-        private readonly string _hwid;
-        private readonly string _hwidSource;
+        // The HWID with its source, or null while it is pending: the machine id could not be
+        // read at construction, and the first use reads it once more before any fallback.
+        // Written once, under _hwidLock. See SettleHwid.
+        private volatile HwidState? _hwidState;
+        private readonly object _hwidLock = new object();
+        // The test hooks of the constructing thread, kept so that the read at the first use
+        // and its warning go where the read at construction went.
+        private readonly Func<bool, MachineIdRead>? _machineIdReader;
+        private readonly Func<LegacyInputs>? _legacyInputsReader;
+        private readonly Action<string>? _hwidWarnHook;
 
         internal const string HwidSourceMachineId = "machine-id";
         internal const string HwidSourceLegacy = "legacy";
         internal const string HwidSourceOverride = "override";
+        /// <summary>
+        /// <see cref="HwidSource"/> of a machine without a usable device ID: the OS machine id
+        /// cannot be read and the fallback fingerprint could not tell this machine from
+        /// others. Never sent: every call that needs the HWID fails with
+        /// <see cref="HwidOverrideRequiredCode"/> before any request.
+        /// </summary>
+        internal const string HwidSourceUnavailable = "unavailable";
+        /// <summary>
+        /// SDK code (definitive): this machine has no usable device ID and the app gave no
+        /// <c>hwidOverride</c>.
+        /// </summary>
+        internal const string HwidOverrideRequiredCode = "hwid_override_required";
+        internal const string HwidOverrideDocsUrl = "https://docs.authforge.cc/features/hwid-override";
+
+        // What a request says about the HWID it carries (hwid_vectors.json, "report"). Fixed
+        // words only: the server records them and decides nothing from them.
+        internal static readonly string[] HwidReportSources = { HwidSourceMachineId, HwidSourceLegacy, HwidSourceOverride };
+        internal static readonly string[] HwidReportReads = { "first", "retry", "late" };
+        internal static readonly string[] HwidReportFallbackReasons =
+        {
+            "no-source", "no-file", "bad-file", "not-started", "timeout", "failed", "no-id", "registry", "error",
+        };
+        internal static readonly string[] HwidReportFallbackAddresses = { "found", "none" };
 
         private const int MinSessionTtlSeconds = 3600;
         private const int MaxSessionTtlSeconds = 604800;
@@ -316,11 +350,17 @@ namespace AuthForge
         /// <summary>
         /// Where the HWID in use came from: <c>"machine-id"</c> (the OS machine id: Windows
         /// MachineGuid, macOS IOPlatformUUID, Linux /etc/machine-id), <c>"legacy"</c> (the
-        /// pre-2.0 fingerprint, used only when the machine id could not be read; a one-line
-        /// stderr warning at construction names the reason) or <c>"override"</c>
-        /// (<c>hwidOverride</c>).
+        /// pre-2.0 fingerprint, used only when the machine id could not be read at construction
+        /// and again at the first use of the HWID; a one-line stderr warning then names the
+        /// reason) or <c>"override"</c> (<c>hwidOverride</c>). <c>"unavailable"</c> means that
+        /// this machine has no usable device ID: the machine id cannot be read and the
+        /// fallback fingerprint has neither a network address nor a disk serial, so it would
+        /// be the same on every such machine. <see cref="GetHwid"/> is then empty and every
+        /// call that needs the HWID fails with <c>hwid_override_required</c>: pass
+        /// <c>hwidOverride</c>. When the machine id could not be read at construction, reading
+        /// this property reads it once more, which can take up to 5 s on macOS.
         /// </summary>
-        public string HwidSource => _hwidSource;
+        public string HwidSource => SettleHwid().Source;
 
         private readonly IReadOnlyList<Ed25519PublicKeyParameters> _verifyPublicKeys;
 
@@ -530,7 +570,10 @@ namespace AuthForge
                 verifyKeys.Add(new Ed25519PublicKeyParameters(publicKeyBytes, 0));
             }
             _verifyPublicKeys = verifyKeys;
-            _hwid = ResolveHwid(hwidOverride, out _hwidSource);
+            _machineIdReader = MachineIdReaderForTests;
+            _legacyInputsReader = LegacyInputsReaderForTests;
+            _hwidWarnHook = ConstructionWarnHookForTests;
+            _hwidState = ResolveHwid(hwidOverride);
 
             // A session lasts its TTL; checking less often than twice per TTL lets it run
             // out between two checks (each lapse then costs a renewal, or ends the session).
@@ -639,6 +682,64 @@ namespace AuthForge
             }
         }
 
+        /// <summary>
+        /// Adds what a validation, a renewal and an offline activation say about the HWID they
+        /// carry: where it came from, which read gave the machine id, or why the SDK fell back
+        /// and whether the fallback has a network address. The server records it in the auth
+        /// log and decides nothing from it. A check-in and a self-ban do not carry it.
+        /// </summary>
+        private void AddHwidReport(Dictionary<string, object?> body)
+        {
+            foreach (var field in HwidReport())
+            {
+                body[field.Key] = field.Value;
+            }
+        }
+
+        /// <summary>The HWID report of this client; settles a pending HWID.</summary>
+        internal IReadOnlyList<KeyValuePair<string, string>> HwidReport()
+        {
+            var state = SettleHwid();
+            if (state.Unusable is not null)
+            {
+                throw HwidOverrideRequired(state);
+            }
+            return HwidReportFields(state.Source, state.Read, state.Reason, state.Address);
+        }
+
+        /// <summary>
+        /// The request fields that say where an HWID came from, in the order they are sent:
+        /// <c>hwidSource</c>, and with it <c>hwidRead</c> or <c>hwidFallbackReason</c> and
+        /// <c>hwidFallbackAddress</c>. A word outside the fixed lists is an error, never a field.
+        /// </summary>
+        internal static IReadOnlyList<KeyValuePair<string, string>> HwidReportFields(
+            string source, string? read, string? reason, string? address)
+        {
+            string Word(string[] list, string? value, string name)
+            {
+                if (value is null || Array.IndexOf(list, value) < 0)
+                {
+                    throw new ArgumentException(name + " is not a word of the HWID report");
+                }
+                return value;
+            }
+
+            var fields = new List<KeyValuePair<string, string>>
+            {
+                new KeyValuePair<string, string>("hwidSource", Word(HwidReportSources, source, "source")),
+            };
+            if (source == HwidSourceMachineId)
+            {
+                fields.Add(new KeyValuePair<string, string>("hwidRead", Word(HwidReportReads, read, "read")));
+            }
+            else if (source == HwidSourceLegacy)
+            {
+                fields.Add(new KeyValuePair<string, string>("hwidFallbackReason", Word(HwidReportFallbackReasons, reason, "reason")));
+                fields.Add(new KeyValuePair<string, string>("hwidFallbackAddress", Word(HwidReportFallbackAddresses, address, "address")));
+            }
+            return fields;
+        }
+
         public bool Login(string licenseKey)
         {
             if (string.IsNullOrEmpty(licenseKey))
@@ -690,16 +791,18 @@ namespace AuthForge
             {
                 var body = BodyWithAppSecret();
                 body["licenseKey"] = licenseKey;
-                body["hwid"] = _hwid;
+                var hwid = RequireHwid();
+                body["hwid"] = hwid;
                 body["nonce"] = GenerateNonce();
                 if (TtlSeconds.HasValue)
                 {
                     body["ttlSeconds"] = TtlSeconds.Value;
                 }
                 AddAppVersion(body);
+                AddHwidReport(body);
 
                 var responseObj = PostJson("/auth/validate", body);
-                var parsed = ParseSignedValidateResponse(responseObj, SentNonce(body), _hwid, licenseKey, WallClock());
+                var parsed = ParseSignedValidateResponse(responseObj, SentNonce(body), hwid, licenseKey, WallClock());
                 var sessionData = ConvertToObjectMap(parsed.PayloadJson);
                 var appVars = parsed.PayloadJson.TryGetValue("appVariables", out var appVarsElement)
                     ? ConvertJsonElementObject(appVarsElement)
@@ -779,13 +882,11 @@ namespace AuthForge
         {
             string? currentSessionToken;
             string? currentLicenseKey;
-            string hwid;
             SessionKind? currentKind;
             lock (_lock)
             {
                 currentSessionToken = _sessionToken;
                 currentLicenseKey = _licenseKey;
-                hwid = _hwid;
                 currentKind = _sessionKind;
             }
 
@@ -797,6 +898,10 @@ namespace AuthForge
             {
                 throw new ArgumentException("offline_session");
             }
+
+            // Outside the lock: the first use of the HWID may read the machine id once more.
+            // A machine without a usable device ID is refused here, before any request.
+            var hwid = RequireHwid();
 
             var resolvedSessionToken = string.IsNullOrWhiteSpace(sessionToken)
                 ? currentSessionToken
@@ -1104,7 +1209,8 @@ namespace AuthForge
 
                 var body = BodyWithAppSecret();
                 body["licenseKey"] = licenseKey;
-                body["hwid"] = _hwid;
+                var renewHwid = RequireHwid();
+                body["hwid"] = renewHwid;
                 body["nonce"] = GenerateNonce();
                 // The session being renewed, expired or not, exactly as held. After "sign out
                 // everywhere" the server renews only for a device that shows a session issued
@@ -1118,6 +1224,7 @@ namespace AuthForge
                     body["ttlSeconds"] = TtlSeconds.Value;
                 }
                 AddAppVersion(body);
+                AddHwidReport(body);
                 var responseObj = PostJson(RenewPath, body);
                 responseObj.TryGetValue("status", out var statusElement);
                 if (!IsSuccessStatus(statusElement))
@@ -1125,7 +1232,7 @@ namespace AuthForge
                     // Only {"status":"failed","error":"<code>"} is a verdict; a server without
                     // the route (404) or a proxy page is transient. The verdict is the code of
                     // the refusal the server signed for this request, when it signed one.
-                    throw HeartbeatRejection(responseObj, licenseKey, _hwid, SentNonce(body));
+                    throw HeartbeatRejection(responseObj, licenseKey, renewHwid, SentNonce(body));
                 }
                 ApplySignedResponse(responseObj, SentNonce(body), licenseKey!, SessionUpdate.Renewal, generation);
                 return null;
@@ -1233,18 +1340,19 @@ namespace AuthForge
         {
             string? sessionToken;
             string? licenseKey;
-            string hwid;
             lock (_lock)
             {
                 sessionToken = _sessionToken;
                 licenseKey = _licenseKey;
-                hwid = _hwid;
             }
 
             if (sessionToken is null || sessionToken.Length == 0)
             {
                 throw new InvalidOperationException("missing_session_token");
             }
+
+            // A session exists, so the HWID was settled when it was sent with the login.
+            var hwid = RequireHwid();
 
             var body = new Dictionary<string, object?>
             {
@@ -1558,13 +1666,14 @@ namespace AuthForge
         {
             var body = BodyWithAppSecret();
             body["licenseKey"] = licenseKey;
-            body["hwid"] = _hwid;
+            body["hwid"] = RequireHwid();
             body["nonce"] = GenerateNonce();
             if (TtlSeconds.HasValue)
             {
                 body["ttlSeconds"] = TtlSeconds.Value;
             }
             AddAppVersion(body);
+            AddHwidReport(body);
             // A network failure throws here; Login() reports it once, as login_failed.
             var responseObj = PostJson("/auth/validate", body);
             ApplySignedResponse(responseObj, SentNonce(body), licenseKey, SessionUpdate.Login);
@@ -1830,7 +1939,7 @@ namespace AuthForge
             var receivedMono = MonotonicClock();
             // Every session payload is signed with this device's hwid and the session's
             // licenseKey: one for another device or license is refused as signature_mismatch.
-            var parsed = ParseSignedValidateResponse(responseObj, expectedNonce, _hwid, licenseKey, receivedWall);
+            var parsed = ParseSignedValidateResponse(responseObj, expectedNonce, RequireHwid(), licenseKey, receivedWall);
 
             lock (_lock)
             {
@@ -1995,43 +2104,252 @@ namespace AuthForge
         private static readonly Regex IoregPlatformUuidRegex = new Regex("\"IOPlatformUUID\"\\s*=\\s*\"([^\"]+)\"", RegexOptions.CultureInvariant);
         private static readonly char[] AsciiWhitespace = { ' ', '\t', '\r', '\n' };
 
-        private string ComputeHwid(out string source)
+        /// <summary>The settled HWID of a client.</summary>
+        private sealed class HwidState
         {
-            string? machineId;
-            string? failure;
-            try
+            /// <summary>The HWID; empty when <see cref="Source"/> is <c>unavailable</c>.</summary>
+            public string Hwid = string.Empty;
+            public string Source = HwidSourceMachineId;
+            /// <summary>With <c>machine-id</c>: which read gave it (first, retry, late).</summary>
+            public string? Read;
+            /// <summary>With <c>legacy</c>: the word for why the machine id could not be read.</summary>
+            public string? Reason;
+            /// <summary>With <c>legacy</c>: whether the fingerprint has a network address (found, none).</summary>
+            public string? Address;
+            /// <summary>With <c>unavailable</c>: why, for the error's message.</summary>
+            public string? Unusable;
+        }
+
+        /// <summary>
+        /// One read of the OS machine id: the normalized id, or <c>null</c> with why in words
+        /// (<see cref="Failure"/>, for the warning) and as a word of the HWID report
+        /// (<see cref="Code"/>). <see cref="Attempt"/> is 2 when the second run of a command
+        /// gave the id.
+        /// </summary>
+        internal readonly struct MachineIdRead
+        {
+            private MachineIdRead(string? id, string? failure, string? code, int attempt)
             {
-                var reader = MachineIdReaderForTests;
-                (machineId, failure) = reader is not null ? reader() : ReadOsMachineId();
-            }
-            catch (Exception ex)
-            {
-                machineId = null;
-                failure = "unexpected error: " + ex.GetType().Name;
+                Id = id;
+                Failure = failure;
+                Code = code;
+                Attempt = attempt;
             }
 
-            if (machineId is not null)
+            public string? Id { get; }
+            public string? Failure { get; }
+            public string? Code { get; }
+            public int Attempt { get; }
+
+            public static MachineIdRead Ok(string id, int attempt = 1) => new MachineIdRead(id, null, null, attempt);
+            public static MachineIdRead Failed(string code, string failure) => new MachineIdRead(null, failure, code, 1);
+        }
+
+        /// <summary>The three inputs of the pre-2.0 fingerprint.</summary>
+        internal readonly struct LegacyInputs
+        {
+            public LegacyInputs(string mac, string cpu, string disk)
             {
-                source = HwidSourceMachineId;
-                return HwidFromMachineId(AppId, machineId);
+                Mac = mac;
+                Cpu = cpu;
+                Disk = disk;
+            }
+
+            public string Mac { get; }
+            public string Cpu { get; }
+            public string Disk { get; }
+        }
+
+        /// <summary>
+        /// At construction: the settled HWID for an override or a machine id that was read, or
+        /// <c>null</c> (pending) when the machine id could not be read. Nothing is decided
+        /// then: see <see cref="SettleHwid"/>.
+        /// </summary>
+        private HwidState? ResolveHwid(string? hwidOverride)
+        {
+            var trimmed = (hwidOverride ?? string.Empty).Trim();
+            if (trimmed.Length > 0)
+            {
+                return new HwidState { Hwid = trimmed, Source = HwidSourceOverride };
+            }
+
+            var read = ReadMachineId(late: false);
+            if (read.Id is null)
+            {
+                return null;
+            }
+
+            return new HwidState
+            {
+                Hwid = HwidFromMachineId(AppId, read.Id),
+                Source = HwidSourceMachineId,
+                Read = read.Attempt == 2 ? "retry" : "first",
+            };
+        }
+
+        /// <summary>
+        /// The HWID with its source, fixed from here on. A client whose machine id could not be
+        /// read at construction reads it once more at the first use of the HWID (a slow start
+        /// at logon may be over by then) and falls back to the legacy fingerprint, with one
+        /// warning, only when that fails too. One client never reports two HWIDs: the first
+        /// caller settles it under a lock and every other caller waits for that result.
+        /// </summary>
+        private HwidState SettleHwid()
+        {
+            var state = _hwidState;
+            if (state is not null)
+            {
+                return state;
+            }
+
+            lock (_hwidLock)
+            {
+                state = _hwidState;
+                if (state is null)
+                {
+                    state = SettlePendingHwid();
+                    _hwidState = state;
+                }
+                return state;
+            }
+        }
+
+        private HwidState SettlePendingHwid()
+        {
+            var read = ReadMachineId(late: true);
+            if (read.Id is not null)
+            {
+                return new HwidState { Hwid = HwidFromMachineId(AppId, read.Id), Source = HwidSourceMachineId, Read = "late" };
+            }
+
+            var failure = read.Failure ?? "no reason given";
+            var inputs = ReadLegacyInputs();
+            var noAddress = IsMissingMacAddress(inputs.Mac);
+            if (noAddress && IsMissingDiskSerial(inputs.Disk))
+            {
+                // Only the processor count and the architecture are left: the same HWID on
+                // every such machine, for example in every container of one size. Such an ID
+                // cannot hold a seat, so no request is sent with it.
+                var cores = inputs.Cpu.Split('-')[0];
+                var why = $"the OS machine id could not be read ({failure}) and the fallback fingerprint has no network "
+                    + $"address and no disk serial, so it would be the same on every machine with {cores} processor cores";
+                WarnHwid($"AuthForge: this machine has no usable device ID ({why}); set hwidOverride. See {HwidOverrideDocsUrl}");
+                return new HwidState { Source = HwidSourceUnavailable, Unusable = why };
             }
 
             // The legacy fingerprint changes with network adapters and disks, so a device on
             // it can lose its seat: say so once, with the reason, instead of falling back silently.
-            source = HwidSourceLegacy;
-            WarnAtConstruction(
-                $"AuthForge: could not read the OS machine id ({failure ?? "no reason given"}); using the legacy fingerprint as the HWID");
-            return HwidFromMachineId(AppId, "legacy:" + ComputeLegacyFingerprint());
+            WarnHwid($"AuthForge: could not read the OS machine id ({failure}); using the legacy fingerprint as the HWID");
+            return new HwidState
+            {
+                Hwid = HwidFromMachineId(AppId, "legacy:" + LegacyFingerprint(inputs)),
+                Source = HwidSourceLegacy,
+                Reason = Array.IndexOf(HwidReportFallbackReasons, read.Code) >= 0 ? read.Code : "error",
+                Address = noAddress ? "none" : "found",
+            };
+        }
+
+        /// <summary>
+        /// The HWID for a request, an activation request or a comparison. Throws
+        /// <c>hwid_override_required</c> on a machine without a usable device ID.
+        /// </summary>
+        private string RequireHwid()
+        {
+            var state = SettleHwid();
+            if (state.Unusable is not null)
+            {
+                throw HwidOverrideRequired(state);
+            }
+            return state.Hwid;
+        }
+
+        private static AuthForgeException HwidOverrideRequired(HwidState state)
+        {
+            return new AuthForgeException(
+                HwidOverrideRequiredCode,
+                $"{HwidOverrideRequiredCode}: this machine has no usable device ID: {state.Unusable}. "
+                + $"Set hwidOverride to an identifier you control. See {HwidOverrideDocsUrl}");
+        }
+
+        /// <summary>No network address in the fingerprint: none was found, or it is all zeros (a loopback interface).</summary>
+        internal static bool IsMissingMacAddress(string mac)
+        {
+            if (mac == "mac-unavailable")
+            {
+                return true;
+            }
+            foreach (var c in mac)
+            {
+                if (c != '0')
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        /// <summary>No disk serial in the fingerprint: the command printed nothing, or could not be run.</summary>
+        internal static bool IsMissingDiskSerial(string disk)
+        {
+            return disk == "empty" || disk == "unavailable" || disk == "disk-unavailable";
+        }
+
+        private void WarnHwid(string message)
+        {
+            if (_hwidWarnHook is not null)
+            {
+                _hwidWarnHook(message);
+                return;
+            }
+
+            try
+            {
+                Console.Error.WriteLine(message);
+            }
+            catch
+            {
+                // A warning must never break the call that needed the HWID.
+            }
+        }
+
+        /// <summary>
+        /// One read of the OS machine id, through the test hook when the client was
+        /// constructed with one. <paramref name="late"/> is the read at the first use of the
+        /// HWID: a command runs once, with the longer deadline.
+        /// </summary>
+        private MachineIdRead ReadMachineId(bool late)
+        {
+            try
+            {
+                return _machineIdReader is not null ? _machineIdReader(late) : ReadOsMachineId(late);
+            }
+            catch (Exception ex)
+            {
+                return MachineIdRead.Failed("error", "unexpected error: " + ex.GetType().Name);
+            }
         }
 
         [ThreadStatic]
-        private static Func<(string? Id, string? Failure)>? _machineIdReaderForTests;
+        private static Func<bool, MachineIdRead>? _machineIdReaderForTests;
 
-        /// <summary>Test hook: replaces the OS machine id read for clients constructed on this thread.</summary>
-        internal static Func<(string? Id, string? Failure)>? MachineIdReaderForTests
+        /// <summary>
+        /// Test hook: replaces the OS machine id read of clients constructed on this thread,
+        /// at construction (<c>false</c>) and at the first use of the HWID (<c>true</c>).
+        /// </summary>
+        internal static Func<bool, MachineIdRead>? MachineIdReaderForTests
         {
             get => _machineIdReaderForTests;
             set => _machineIdReaderForTests = value;
+        }
+
+        [ThreadStatic]
+        private static Func<LegacyInputs>? _legacyInputsReaderForTests;
+
+        /// <summary>Test hook: replaces the inputs of the legacy fingerprint of clients constructed on this thread.</summary>
+        internal static Func<LegacyInputs>? LegacyInputsReaderForTests
+        {
+            get => _legacyInputsReaderForTests;
+            set => _legacyInputsReaderForTests = value;
         }
 
         /// <summary>Derive the HWID from an already-normalized machine id (or a <c>legacy:</c> fallback id).</summary>
@@ -2117,20 +2435,27 @@ namespace AuthForge
         private const int IoregRetryTimeoutMs = 5000;
 
         /// <summary>
-        /// Reads the OS machine id: (normalized id, null), or (null, why it could not be read).
+        /// Reads the OS machine id. At construction ioreg gets a second run with a longer
+        /// deadline; the late read (at the first use of the HWID) is one run with that deadline.
         /// </summary>
-        private static (string? Id, string? Failure) ReadOsMachineId()
+        private static MachineIdRead ReadOsMachineId(bool late)
         {
             if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
             {
+                if (late)
+                {
+                    return ReadIoregPlatformUuid(IoregRetryTimeoutMs, attempt: 1);
+                }
+
                 // ioreg can be slow right after boot or under load: one more try, with a
-                // longer deadline, before falling back.
-                var (id, _) = ReadIoregPlatformUuid(MachineIdCommandTimeoutMs);
-                return id is not null ? (id, null) : ReadIoregPlatformUuid(IoregRetryTimeoutMs);
+                // longer deadline, before giving up for now.
+                var first = ReadIoregPlatformUuid(MachineIdCommandTimeoutMs, attempt: 1);
+                return first.Id is not null ? first : ReadIoregPlatformUuid(IoregRetryTimeoutMs, attempt: 2);
             }
 
             if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
             {
+                var code = "no-file";
                 foreach (var file in LinuxMachineIdPaths)
                 {
                     try
@@ -2138,8 +2463,9 @@ namespace AuthForge
                         var id = NormalizeMachineId(System.IO.File.ReadAllText(file));
                         if (id != null)
                         {
-                            return (id, null);
+                            return MachineIdRead.Ok(id);
                         }
+                        code = "bad-file";
                     }
                     catch
                     {
@@ -2147,7 +2473,7 @@ namespace AuthForge
                     }
                 }
 
-                return (null, string.Join(" and ", LinuxMachineIdPaths) + " are missing, unreadable or not a valid id");
+                return MachineIdRead.Failed(code, string.Join(" and ", LinuxMachineIdPaths) + " are missing, unreadable or not a valid id");
             }
 
             if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
@@ -2155,19 +2481,19 @@ namespace AuthForge
                 return ReadWindowsMachineGuid();
             }
 
-            return (null, "no machine id source on " + RuntimeInformation.OSDescription);
+            return MachineIdRead.Failed("no-source", "no machine id source on " + RuntimeInformation.OSDescription);
         }
 
-        private static (string? Id, string? Failure) ReadIoregPlatformUuid(int timeoutMs)
+        private static MachineIdRead ReadIoregPlatformUuid(int timeoutMs, int attempt)
         {
-            var output = RunMachineIdCommand("/usr/sbin/ioreg", "-rd1 -c IOPlatformExpertDevice", timeoutMs, out var failure);
+            var output = RunMachineIdCommand("/usr/sbin/ioreg", "-rd1 -c IOPlatformExpertDevice", timeoutMs, out var failure, out var code);
             if (output is null)
             {
-                return (null, failure);
+                return MachineIdRead.Failed(code ?? "failed", failure ?? "ioreg could not be run");
             }
 
             var id = NormalizeMachineId(ParseIoregPlatformUuid(output));
-            return id is not null ? (id, null) : (null, "ioreg printed no valid IOPlatformUUID");
+            return id is not null ? MachineIdRead.Ok(id, attempt) : MachineIdRead.Failed("no-id", "ioreg printed no valid IOPlatformUUID");
         }
 
         private const int ErrorSuccess = 0;
@@ -2199,7 +2525,7 @@ namespace AuthForge
         /// HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid from the 64-bit registry view (also
         /// from a 32-bit process), read with RegGetValueW: no reg.exe child process.
         /// </summary>
-        private static (string? Id, string? Failure) ReadWindowsMachineGuid()
+        private static MachineIdRead ReadWindowsMachineGuid()
         {
             try
             {
@@ -2228,23 +2554,28 @@ namespace AuthForge
 
                 if (rc != ErrorSuccess)
                 {
-                    return (null, $"reading MachineGuid from the registry failed (error {rc})");
+                    return MachineIdRead.Failed("registry", $"reading MachineGuid from the registry failed (error {rc})");
                 }
 
                 var length = (int)Math.Min(size / sizeof(char), (uint)buffer.Length);
                 var id = NormalizeMachineId(new string(buffer, 0, length).TrimEnd('\0'));
-                return id is not null ? (id, null) : (null, "MachineGuid in the registry is not a valid id");
+                return id is not null ? MachineIdRead.Ok(id) : MachineIdRead.Failed("no-id", "MachineGuid in the registry is not a valid id");
             }
             catch (Exception ex)
             {
-                return (null, "reading MachineGuid from the registry failed (" + ex.GetType().Name + ")");
+                return MachineIdRead.Failed("error", "reading MachineGuid from the registry failed (" + ex.GetType().Name + ")");
             }
         }
 
-        /// <summary>Runs a command and returns its full stdout, or <c>null</c> and the reason.</summary>
-        private static string? RunMachineIdCommand(string fileName, string arguments, int timeoutMs, out string? failure)
+        /// <summary>
+        /// Runs a command and returns its full stdout, or <c>null</c> with the reason in words
+        /// and as a word of the HWID report (not-started, timeout, failed).
+        /// </summary>
+        private static string? RunMachineIdCommand(string fileName, string arguments, int timeoutMs, out string? failure, out string? code)
         {
             var name = System.IO.Path.GetFileName(fileName);
+            var started = false;
+            code = null;
             try
             {
                 var startInfo = new ProcessStartInfo
@@ -2261,8 +2592,10 @@ namespace AuthForge
                 if (process is null)
                 {
                     failure = name + " could not be started";
+                    code = "not-started";
                     return null;
                 }
+                started = true;
 
                 // Read asynchronously so a full pipe buffer cannot block the child past the timeout.
                 // Stderr is drained and discarded.
@@ -2280,18 +2613,21 @@ namespace AuthForge
                     }
 
                     failure = $"{name} did not finish within {timeoutMs / 1000} s";
+                    code = "timeout";
                     return null;
                 }
 
                 if (!stdoutTask.Wait(timeoutMs))
                 {
                     failure = $"{name} did not finish within {timeoutMs / 1000} s";
+                    code = "timeout";
                     return null;
                 }
 
                 if (process.ExitCode != 0)
                 {
                     failure = $"{name} exited with code {process.ExitCode}";
+                    code = "failed";
                     return null;
                 }
 
@@ -2301,34 +2637,30 @@ namespace AuthForge
             catch (Exception ex)
             {
                 failure = $"{name} could not be run ({ex.GetType().Name})";
+                code = started ? "failed" : "not-started";
                 return null;
             }
         }
 
         // Pre-2.0 fingerprint, kept only as the fallback when no OS machine id is readable.
-        private string ComputeLegacyFingerprint()
+        // Its inputs, their order and the hash are those of every release since 2.0: a
+        // machine that is on it stays on the same HWID.
+        private LegacyInputs ReadLegacyInputs()
         {
-            var mac = SafeMacAddress();
-            var cpu = SafeCpuInfo();
-            var disk = SafeDiskSerial();
-            var material = $"mac:{mac}|cpu:{cpu}|disk:{disk}";
+            return _legacyInputsReader is not null
+                ? _legacyInputsReader()
+                : new LegacyInputs(SafeMacAddress(), SafeCpuInfo(), SafeDiskSerial());
+        }
+
+        internal static string LegacyFingerprint(LegacyInputs inputs)
+        {
+            var material = $"mac:{inputs.Mac}|cpu:{inputs.Cpu}|disk:{inputs.Disk}";
             byte[] hash;
             using (var sha256 = SHA256.Create())
             {
                 hash = sha256.ComputeHash(Encoding.UTF8.GetBytes(material));
             }
             return ToHexLower(hash);
-        }
-
-        private string ResolveHwid(string? hwidOverride, out string source)
-        {
-            var trimmed = (hwidOverride ?? string.Empty).Trim();
-            if (trimmed.Length > 0)
-            {
-                source = HwidSourceOverride;
-                return trimmed;
-            }
-            return ComputeHwid(out source);
         }
 
         private string SafeMacAddress()

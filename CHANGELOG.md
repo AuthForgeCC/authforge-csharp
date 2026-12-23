@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+### Changed: check this when upgrading
+
+- **A machine without a usable device ID no longer sends a shared HWID: `hwid_override_required`.** When the OS machine id cannot be read, the SDK falls back to a fingerprint of a network address, the processor count and architecture, and a disk serial. On Linux the network address it takes is the loopback interface's, which is all zeros, so in a container without `/etc/machine-id`, where `lsblk` prints no serial either, only the processor count and architecture were left: every container with the same number of cores sent the same HWID. All of them shared one seat, a license with one seat let every such container in, and a reset or a blacklist entry for that HWID hit all of them. From this release the SDK does not use a fingerprint that has neither a network address nor a disk serial. On such a machine `HwidSource` is `unavailable`, `GetHwid()` is empty, one line on stderr says why, and no request is sent: `Login()` returns `false` with `LastFailure.Code` `hwid_override_required`, `ValidateLicense()` returns that code, `ActivateOffline()`, `SelfBan()` and `CreateActivationRequest()` throw an `AuthForgeException` with it, and `LoginFromFile()` refuses a file bound to devices with it (a file for any device works as before, and `VerifyLicenseFile()` reports a bound file as `hwid_mismatch`). The code is definitive and is in `DefinitiveErrorCodes`.
+- **Who has to act:** an app that runs in Linux containers (or on another machine without an OS machine id whose network address and disk serial cannot be read) and does not pass `hwidOverride`. It worked before, on the shared HWID, also with a license for unlimited devices, and stops with 3.3.0. Pass `hwidOverride` with an identifier you assign to each instance, or give the machine an id of its own. A machine whose OS machine id can be read is not affected, and neither is one whose fingerprint has a network address or a disk serial: it keeps the HWID it had.
+
+### Fixes
+
+- **A slow start no longer gives a computer a second HWID.** When the OS machine id could not be read at construction (on macOS `ioreg` did not answer in time, for example at logon), the SDK fell back to the legacy fingerprint at once, and the license server saw a second device: a license with one seat answered `hwid_mismatch`, and one with free seats lost a seat. The client now decides nothing at construction in that case. The first call that needs the HWID (`Login()`, `ValidateLicense()`, `GetHwid()`, `HwidSource`, `CreateActivationRequest()`, `VerifyLicenseFile()`, `LoginFromFile()`, `ActivateOffline()`, `SelfBan()`) reads the machine id once more, on macOS with one run of `ioreg` with 5 s, and uses it when that read works. Only when it fails too does the SDK fall back, and the warning on stderr is written then, not at construction. A client whose first read works behaves as before, and a HWID never changes during the life of a client.
+- The legacy fingerprint itself is unchanged: a machine that was on it, and has a network address or a disk serial in it, stays on the same HWID.
+
+### Added
+
+- **The SDK reports where the HWID came from.** `Login()`, `ValidateLicense()`, a renewal and `ActivateOffline()` send `hwidSource` (`machine-id`, `legacy`, `override`) and, with it, `hwidRead` (`first`, `retry`, `late`: which read gave the machine id) or `hwidFallbackReason` and `hwidFallbackAddress` (why the SDK fell back, as one word of a fixed list, and whether the fingerprint has a network address). The values are fixed words: no text, path or address. AuthForge records them in the app's auth log, the dashboard marks a device that is on a fallback ID, and nothing is decided from them. A check-in and `SelfBan()` do not send them. An older AuthForge backend ignores the fields.
+- `HwidSource` can be `unavailable` (see above).
+- The shared vectors cover it: `hwid_vectors.json` is version 3 with a `report` section, a check-in in `session_scenario_vectors.json` must not carry the report, and the request of `self_serve_activation_vectors.json` carries `hwidSource`.
+
 ## 3.2.0
 
 ### Added

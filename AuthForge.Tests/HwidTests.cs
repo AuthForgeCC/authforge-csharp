@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.Json;
 using Microsoft.Win32;
 using Xunit;
@@ -27,7 +28,7 @@ public class HwidTests
     public void Vectors_HaveExpectedShape()
     {
         var root = LoadVectors();
-        Assert.Equal(2, root.GetProperty("version").GetInt32());
+        Assert.Equal(3, root.GetProperty("version").GetInt32());
         Assert.Equal(AuthForgeClient.HwidV2Prefix, root.GetProperty("prefix").GetString());
         foreach (var key in new[] { "hwid", "normalize", "ioreg", "regQuery" })
         {
@@ -89,61 +90,315 @@ public class HwidTests
         Assert.Equal("override", client.HwidSource);
     }
 
+    private const string MachineId = "3f2504e0-4f89-11d3-9a0c-0305e82c3301";
+    private static readonly string MachineIdHwid = AuthForgeClient.HwidFromMachineId("test-app", MachineId);
+
+    private static string FallbackWarning(string reason) =>
+        $"AuthForge: could not read the OS machine id ({reason}); using the legacy fingerprint as the HWID";
+
+    private static AuthForgeClient.MachineIdRead Ok(int attempt = 1) => AuthForgeClient.MachineIdRead.Ok(MachineId, attempt);
+
+    private static AuthForgeClient.MachineIdRead Failed(string code, string failure = "the read failed") =>
+        AuthForgeClient.MachineIdRead.Failed(code, failure);
+
+    /// <summary>A fallback fingerprint that tells machines apart: a network address and a disk serial.</summary>
+    private static readonly AuthForgeClient.LegacyInputs RealInputs = new("aabbccddeeff", "8-X64", "S3RIAL0001");
+
+    private static Dictionary<string, string> Report(AuthForgeClient client) =>
+        client.HwidReport().ToDictionary(f => f.Key, f => f.Value, StringComparer.Ordinal);
+
     [Fact]
     public void HwidOverride_DoesNotReadTheMachineId()
     {
-        var (client, warnings) = Construct(() => throw new InvalidOperationException("must not be read"), hwidOverride: "tg:123");
+        var machine = new FakeMachine(_ => throw new InvalidOperationException("must not be read"));
+        var client = machine.Construct(hwidOverride: "tg:123");
         Assert.Equal("override", client.HwidSource);
-        Assert.Empty(warnings);
+        Assert.Equal("tg:123", client.GetHwid());
+        Assert.Equal(new Dictionary<string, string> { ["hwidSource"] = "override" }, Report(client));
+        Assert.Empty(machine.Reads);
+        Assert.Equal(0, machine.InputReads);
+        Assert.Empty(machine.Warnings);
     }
 
-    [Fact]
-    public void MachineId_IsTheHwidSource_WithoutAWarning()
+    [Theory]
+    [InlineData(1, "first")]
+    [InlineData(2, "retry")]
+    public void MachineId_IsTheHwidSource_WithoutAWarning(int attempt, string read)
     {
-        const string machineId = "3f2504e0-4f89-11d3-9a0c-0305e82c3301";
-        var (client, warnings) = Construct(() => (machineId, null));
+        var machine = new FakeMachine(_ => Ok(attempt));
+        var client = machine.Construct();
+        Assert.Equal(new[] { false }, machine.Reads);
         Assert.Equal("machine-id", client.HwidSource);
-        Assert.Equal(AuthForgeClient.HwidFromMachineId("test-app", machineId), client.GetHwid());
-        Assert.Empty(warnings);
+        Assert.Equal(MachineIdHwid, client.GetHwid());
+        Assert.Equal(new Dictionary<string, string> { ["hwidSource"] = "machine-id", ["hwidRead"] = read }, Report(client));
+        // Settled at construction: nothing more is read, and no fingerprint is taken.
+        Assert.Equal(new[] { false }, machine.Reads);
+        Assert.Equal(0, machine.InputReads);
+        Assert.Empty(machine.Warnings);
+    }
+
+    public static IEnumerable<object[]> FirstUses() => new[]
+    {
+        new object[] { "GetHwid" }, new object[] { "HwidSource" }, new object[] { "CreateActivationRequest" },
+        new object[] { "VerifyLicenseFile" }, new object[] { "LoginFromFile" }, new object[] { "HwidReport" },
+    };
+
+    private static void Use(AuthForgeClient client, string use)
+    {
+        const string notAFile = "-----BEGIN AUTHFORGE LICENSE-----\nnot a file\n";
+        switch (use)
+        {
+            case "GetHwid": client.GetHwid(); break;
+            case "HwidSource": _ = client.HwidSource; break;
+            case "CreateActivationRequest": client.CreateActivationRequest(); break;
+            case "VerifyLicenseFile": client.VerifyLicenseFile(notAFile); break;
+            case "LoginFromFile": client.LoginFromFile(notAFile); break;
+            case "HwidReport": client.HwidReport(); break;
+            default: throw new InvalidOperationException(use);
+        }
+    }
+
+    [Theory]
+    [MemberData(nameof(FirstUses))]
+    public void AMachineIdThatCannotBeReadAtConstruction_IsReadOnceMoreAtTheFirstUse(string use)
+    {
+        var machine = new FakeMachine(late => late ? Ok() : Failed("timeout", "ioreg did not finish within 5 s"));
+        var client = machine.Construct();
+        // Construction decides nothing: no warning, and no fallback fingerprint is taken.
+        Assert.Equal(new[] { false }, machine.Reads);
+        Assert.Equal(0, machine.InputReads);
+        Assert.Empty(machine.Warnings);
+
+        Use(client, use);
+
+        Assert.Equal(new[] { false, true }, machine.Reads);
+        Assert.Equal("machine-id", client.HwidSource);
+        Assert.Equal(MachineIdHwid, client.GetHwid());
+        Assert.Equal(new Dictionary<string, string> { ["hwidSource"] = "machine-id", ["hwidRead"] = "late" }, Report(client));
+        // A settled HWID is never read again; the fallback was never computed.
+        Assert.Equal(new[] { false, true }, machine.Reads);
+        Assert.Equal(0, machine.InputReads);
+        Assert.Empty(machine.Warnings);
     }
 
     [Fact]
-    public void UnreadableMachineId_FallsBackToTheLegacyFingerprint_WithOneWarning()
+    public void UnreadableMachineId_FallsBackToTheLegacyFingerprint_WithOneWarningAtTheFirstUse()
     {
-        var (client, warnings) = Construct(() => (null, "ioreg did not finish within 5 s"));
+        var machine = new FakeMachine(
+            late => late ? Failed("failed", "ioreg exited with code 1") : Failed("timeout", "ioreg did not finish within 5 s"),
+            RealInputs);
+        var client = machine.Construct();
+        Assert.Equal(new[] { false }, machine.Reads);
+        Assert.Empty(machine.Warnings);
+
         Assert.Equal("legacy", client.HwidSource);
-        Assert.Matches("^[0-9a-f]{64}$", client.GetHwid());
+        // The warning and the report name the reason of the late read.
+        Assert.Equal(new[] { FallbackWarning("ioreg exited with code 1") }, machine.Warnings);
         Assert.Equal(
-            new[] { "AuthForge: could not read the OS machine id (ioreg did not finish within 5 s); using the legacy fingerprint as the HWID" },
-            warnings);
+            new Dictionary<string, string>
+            {
+                ["hwidSource"] = "legacy", ["hwidFallbackReason"] = "failed", ["hwidFallbackAddress"] = "found",
+            },
+            Report(client));
+        Assert.Equal(client.GetHwid(), client.GetHwid());
+        Assert.Equal(new[] { false, true }, machine.Reads);
+        Assert.Equal(1, machine.InputReads);
+        Assert.Single(machine.Warnings);
+    }
+
+    [Fact]
+    public void TheLegacyFingerprint_IsTheOneOf320_TheSameInputsInTheSameOrder()
+    {
+        var machine = new FakeMachine(_ => Failed("no-file"), RealInputs);
+        var client = machine.Construct();
+        using var sha = System.Security.Cryptography.SHA256.Create();
+        var legacy = Convert.ToHexString(sha.ComputeHash(Encoding.UTF8.GetBytes("mac:aabbccddeeff|cpu:8-X64|disk:S3RIAL0001"))).ToLowerInvariant();
+        Assert.Equal(legacy, AuthForgeClient.LegacyFingerprint(RealInputs));
+        Assert.Equal(AuthForgeClient.HwidFromMachineId("test-app", "legacy:" + legacy), client.GetHwid());
     }
 
     [Fact]
     public void MachineIdReadThatThrows_FallsBackWithTheReason()
     {
-        var (client, warnings) = Construct(() => throw new InvalidOperationException("boom"));
+        var machine = new FakeMachine(_ => throw new InvalidOperationException("boom"), RealInputs);
+        var client = machine.Construct();
+        Assert.Empty(machine.Warnings);
         Assert.Equal("legacy", client.HwidSource);
-        Assert.Equal(
-            new[] { "AuthForge: could not read the OS machine id (unexpected error: InvalidOperationException); using the legacy fingerprint as the HWID" },
-            warnings);
+        Assert.Equal(new[] { FallbackWarning("unexpected error: InvalidOperationException") }, machine.Warnings);
+        Assert.Equal("error", Report(client)["hwidFallbackReason"]);
     }
 
-    private static (AuthForgeClient Client, List<string> Warnings) Construct(
-        Func<(string? Id, string? Failure)> reader,
-        string? hwidOverride = null)
+    [Fact]
+    public void ConcurrentFirstUses_SettleTheHwidOnce()
     {
-        var warnings = new List<string>();
-        AuthForgeClient.MachineIdReaderForTests = reader;
-        AuthForgeClient.ConstructionWarnHookForTests = warnings.Add;
-        try
+        using var release = new ManualResetEventSlim(false);
+        var machine = new FakeMachine(
+            late =>
+            {
+                if (late)
+                {
+                    // Hold the late read until every thread is waiting for the HWID.
+                    release.Wait(TimeSpan.FromSeconds(10));
+                }
+                return Failed("timeout", "ioreg did not finish within 5 s");
+            },
+            RealInputs);
+        var client = machine.Construct();
+
+        const int threads = 16;
+        var hwids = new string[threads];
+        var sources = new string[threads];
+        using var started = new CountdownEvent(threads);
+        var workers = Enumerable.Range(0, threads).Select(n => new Thread(() =>
         {
-            var client = new AuthForgeClient("test-app", "s", TestPublicKey, apiBaseUrl: "http://127.0.0.1", hwidOverride: hwidOverride);
-            return (client, warnings);
+            started.Signal();
+            hwids[n] = n % 2 == 0 ? client.GetHwid() : client.HwidReport()[0].Value == "legacy" ? client.GetHwid() : "wrong";
+            sources[n] = client.HwidSource;
+        })).ToList();
+        workers.ForEach(t => t.Start());
+        Assert.True(started.Wait(TimeSpan.FromSeconds(10)));
+        Thread.Sleep(200);
+        release.Set();
+        workers.ForEach(t => Assert.True(t.Join(TimeSpan.FromSeconds(20))));
+
+        Assert.Single(hwids.Distinct());
+        Assert.Matches("^[0-9a-f]{64}$", hwids[0]);
+        Assert.All(sources, s => Assert.Equal("legacy", s));
+        // One late read, one fingerprint and one warning, whatever the number of callers.
+        Assert.Equal(new[] { false, true }, machine.Reads);
+        Assert.Equal(1, machine.InputReads);
+        Assert.Single(machine.Warnings);
+    }
+
+    // What the reader of a pretend machine answers for a word of hwid_vectors.json.
+    private static AuthForgeClient.MachineIdRead ReadFor(JsonElement spec)
+    {
+        var result = spec.GetProperty("result").GetString()!;
+        return result == "id" ? Ok(spec.GetProperty("attempt").GetInt32()) : Failed(result, "reason " + result);
+    }
+
+    [Fact]
+    public void HwidReport_MatchesVectors_TheWordListsAndEveryCaseFromConstructionToTheFirstUse()
+    {
+        var report = LoadVectors().GetProperty("report");
+        string[] Words(string name) => report.GetProperty(name).EnumerateArray().Select(e => e.GetString()!).ToArray();
+        Assert.Equal(Words("sources"), AuthForgeClient.HwidReportSources);
+        Assert.Equal(Words("reads"), AuthForgeClient.HwidReportReads);
+        Assert.Equal(Words("fallbackReasons"), AuthForgeClient.HwidReportFallbackReasons);
+        Assert.Equal(Words("fallbackAddresses"), AuthForgeClient.HwidReportFallbackAddresses);
+        Assert.Equal(new[] { "hwidSource", "hwidRead", "hwidFallbackReason", "hwidFallbackAddress" }, Words("fields"));
+
+        var reasonsSeen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var c in report.GetProperty("cases").EnumerateArray())
+        {
+            var name = c.GetProperty("name").GetString()!;
+            var expect = c.GetProperty("expect");
+            string? Opt(JsonElement parent, string key) =>
+                parent.TryGetProperty(key, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+            var source = expect.GetProperty("source").GetString()!;
+            // The fields, in the order they are sent.
+            var fields = c.GetProperty("fields").EnumerateObject().Select(p => new KeyValuePair<string, string>(p.Name, p.Value.GetString()!)).ToList();
+            Assert.True(
+                fields.SequenceEqual(AuthForgeClient.HwidReportFields(source, Opt(expect, "read"), Opt(expect, "reason"), Opt(expect, "address"))),
+                $"report case {name}: fields");
+
+            // The same case through a client: every reason word can be produced by a reader.
+            var construction = c.GetProperty("construction");
+            var late = c.GetProperty("late");
+            var machine = new FakeMachine(
+                isLate =>
+                {
+                    var spec = isLate ? late : construction;
+                    Assert.True(spec.ValueKind == JsonValueKind.Object, $"report case {name}: a read that must not happen");
+                    return ReadFor(spec);
+                },
+                // "none": no network address, but a disk serial, so the fingerprint still tells machines apart.
+                Opt(c, "address") == "none" ? new AuthForgeClient.LegacyInputs("mac-unavailable", "8-X64", "S3RIAL0001") : RealInputs);
+            var client = machine.Construct(hwidOverride: c.GetProperty("override").GetBoolean() ? "seat-7" : null);
+            Assert.True(machine.Warnings.Count == 0, $"report case {name}: nothing is written at construction");
+            Assert.True(fields.SequenceEqual(client.HwidReport()), $"report case {name}: the client's report");
+            Assert.Equal(source, client.HwidSource);
+            Assert.True(expect.GetProperty("warnings").GetInt32() == machine.Warnings.Count, $"report case {name}: warnings");
+            var expectedReads = new List<bool>();
+            if (construction.ValueKind == JsonValueKind.Object) expectedReads.Add(false);
+            if (late.ValueKind == JsonValueKind.Object) expectedReads.Add(true);
+            Assert.True(expectedReads.SequenceEqual(machine.Reads), $"report case {name}: reads");
+            if (Opt(expect, "reason") is { } reason)
+            {
+                reasonsSeen.Add(reason);
+            }
         }
-        finally
+        Assert.Equal(AuthForgeClient.HwidReportFallbackReasons.OrderBy(r => r, StringComparer.Ordinal), reasonsSeen.OrderBy(r => r, StringComparer.Ordinal));
+    }
+
+    [Fact]
+    public void HwidReportFields_RefuseAWordOutsideTheFixedLists()
+    {
+        Assert.Throws<ArgumentException>(() => AuthForgeClient.HwidReportFields("guess", null, null, null));
+        Assert.Throws<ArgumentException>(() => AuthForgeClient.HwidReportFields("unavailable", null, null, null));
+        Assert.Throws<ArgumentException>(() => AuthForgeClient.HwidReportFields("machine-id", "second", null, null));
+        Assert.Throws<ArgumentException>(() => AuthForgeClient.HwidReportFields("machine-id", null, null, null));
+        Assert.Throws<ArgumentException>(() => AuthForgeClient.HwidReportFields("legacy", null, "/etc/machine-id: missing", "found"));
+        Assert.Throws<ArgumentException>(() => AuthForgeClient.HwidReportFields("legacy", null, "timeout", "aa:bb:cc:dd:ee:ff"));
+    }
+
+    [Fact]
+    public void AReaderWordOutsideTheList_IsReportedAsError()
+    {
+        var machine = new FakeMachine(_ => Failed("C:\\Users\\name", "a reader that names a path"), RealInputs);
+        var client = machine.Construct();
+        Assert.Equal("error", Report(client)["hwidFallbackReason"]);
+    }
+
+    /// <summary>
+    /// A pretend machine: what a read of the OS machine id gives at construction
+    /// (<c>false</c>) and at the first use of the HWID (<c>true</c>), and the inputs of the
+    /// legacy fingerprint. Records the reads, how often the inputs were taken and the
+    /// warnings, from construction on.
+    /// </summary>
+    private sealed class FakeMachine
+    {
+        private readonly Func<bool, AuthForgeClient.MachineIdRead> _reader;
+        private readonly AuthForgeClient.LegacyInputs? _inputs;
+        private readonly object _gate = new();
+        private readonly List<bool> _reads = new();
+        private readonly List<string> _warnings = new();
+        private int _inputReads;
+
+        public FakeMachine(Func<bool, AuthForgeClient.MachineIdRead> reader, AuthForgeClient.LegacyInputs? inputs = null)
         {
-            AuthForgeClient.MachineIdReaderForTests = null;
-            AuthForgeClient.ConstructionWarnHookForTests = null;
+            _reader = reader;
+            _inputs = inputs;
+        }
+
+        public IReadOnlyList<bool> Reads { get { lock (_gate) { return _reads.ToList(); } } }
+        public IReadOnlyList<string> Warnings { get { lock (_gate) { return _warnings.ToList(); } } }
+        public int InputReads => Volatile.Read(ref _inputReads);
+
+        public AuthForgeClient Construct(string? hwidOverride = null, string apiBaseUrl = "http://127.0.0.1:9", Action<string, Exception?>? onFailure = null)
+        {
+            AuthForgeClient.MachineIdReaderForTests = late =>
+            {
+                lock (_gate) { _reads.Add(late); }
+                return _reader(late);
+            };
+            AuthForgeClient.LegacyInputsReaderForTests = () =>
+            {
+                Interlocked.Increment(ref _inputReads);
+                return _inputs ?? throw new InvalidOperationException("the legacy fingerprint must not be taken");
+            };
+            AuthForgeClient.ConstructionWarnHookForTests = message => { lock (_gate) { _warnings.Add(message); } };
+            try
+            {
+                return new AuthForgeClient(
+                    "test-app", "s", TestPublicKey, apiBaseUrl: apiBaseUrl, onFailure: onFailure, requestTimeout: 2, hwidOverride: hwidOverride);
+            }
+            finally
+            {
+                AuthForgeClient.MachineIdReaderForTests = null;
+                AuthForgeClient.LegacyInputsReaderForTests = null;
+                AuthForgeClient.ConstructionWarnHookForTests = null;
+            }
         }
     }
 
@@ -215,7 +470,15 @@ public class HwidTests
     [Fact]
     public void ComputedHwid_IsStableLowercaseSha256Hex()
     {
-        var a = new AuthForgeClient("test-app", "s", TestPublicKey, apiBaseUrl: "http://127.0.0.1").GetHwid();
+        var first = new AuthForgeClient("test-app", "s", TestPublicKey, apiBaseUrl: "http://127.0.0.1");
+        if (first.HwidSource == "unavailable")
+        {
+            // A machine without a usable device ID (a container without /etc/machine-id,
+            // network address and disk serial): there is no HWID to compare.
+            Assert.Equal(string.Empty, first.GetHwid());
+            return;
+        }
+        var a = first.GetHwid();
         var b = new AuthForgeClient("test-app", "s", TestPublicKey, apiBaseUrl: "http://127.0.0.1").GetHwid();
         var other = new AuthForgeClient("other-app", "s", TestPublicKey, apiBaseUrl: "http://127.0.0.1").GetHwid();
         Assert.Equal(a, b);

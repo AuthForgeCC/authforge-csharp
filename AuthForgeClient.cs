@@ -2291,8 +2291,11 @@ namespace AuthForge
         /// <summary>No disk serial in the fingerprint: the command printed nothing, or could not be run.</summary>
         internal static bool IsMissingDiskSerial(string disk)
         {
-            return disk == "empty" || disk == "unavailable" || disk == "disk-unavailable";
+            return Array.IndexOf(MissingDiskInputs, disk) >= 0;
         }
+
+        /// <summary>What the disk input is when there is no serial: nothing printed, no command, no known OS.</summary>
+        internal static readonly string[] MissingDiskInputs = { "empty", "unavailable", "disk-unavailable" };
 
         private void WarnHwid(string message)
         {
@@ -2699,28 +2702,45 @@ namespace AuthForge
 
         private string SafeDiskSerial()
         {
-            var system = RuntimeInformation.OSDescription.ToLowerInvariant();
+            return DiskInput(
+                RuntimeInformation.OSDescription.ToLowerInvariant(),
+                RuntimeInformation.IsOSPlatform(OSPlatform.OSX),
+                RunCommand);
+        }
+
+        /// <summary>
+        /// The disk input of the legacy fingerprint. <paramref name="system"/> is the lower-cased OS
+        /// description; <paramref name="run"/> gives what a command printed, or <c>null</c> when it
+        /// could not be run or did not end in time. On Windows and Linux the input is what it has
+        /// been since 2.0: the compacted output, cut at 256 characters. On macOS it is the data
+        /// volume's UUID (see <see cref="MacosDiskInput"/>).
+        /// </summary>
+        internal static string DiskInput(string system, bool isMacOs, Func<string, string, string?> run)
+        {
             try
             {
                 if (system.Contains("windows", StringComparison.Ordinal))
                 {
-                    return RunCommand("wmic", "diskdrive get serialnumber");
+                    return CompactCommandOutput(run("wmic", "diskdrive get serialnumber"));
                 }
 
                 if (system.Contains("linux", StringComparison.Ordinal))
                 {
-                    var outText = RunCommand("lsblk", "-ndo SERIAL");
+                    var outText = CompactCommandOutput(run("lsblk", "-ndo SERIAL"));
                     if (!string.IsNullOrWhiteSpace(outText))
                     {
                         return outText;
                     }
 
-                    return RunCommand("udevadm", "info --query=property --name=sda");
+                    return CompactCommandOutput(run("udevadm", "info --query=property --name=sda"));
                 }
 
-                if (system.Contains("darwin", StringComparison.Ordinal) || RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
+                if (system.Contains("darwin", StringComparison.Ordinal) || isMacOs)
                 {
-                    return RunCommand("system_profiler", "SPStorageDataType");
+                    // The raw report: the volumes are told apart by its lines. By its full path,
+                    // like ioreg (until 3.2.0 by name, found through PATH).
+                    var report = run("/usr/sbin/system_profiler", "SPStorageDataType");
+                    return report is null ? "unavailable" : MacosDiskInput(report);
                 }
             }
             catch
@@ -2731,7 +2751,73 @@ namespace AuthForge
             return "disk-unavailable";
         }
 
-        private static string RunCommand(string fileName, string arguments)
+        private static readonly Regex UuidToken = new Regex(
+            "[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}",
+            RegexOptions.CultureInvariant);
+
+        private static readonly char[] AsciiWhiteSpace = { ' ', '\t', '\r', '\n', '\v', '\f' };
+
+        /// <summary>
+        /// The disk input of the legacy fingerprint on macOS, from the text that
+        /// <c>/usr/sbin/system_profiler SPStorageDataType</c> prints: the volume UUID of the data volume
+        /// (mounted at <c>/System/Volumes/Data</c>), or of the root volume where the report shows no
+        /// data volume or no UUID for it, in lower case; <c>empty</c> when it shows neither.
+        /// Only the mount point and the shape of the UUID are read, never a label, so the language
+        /// of the report does not matter. Until 3.2.0 the input was the first 256 characters of the
+        /// report, which hold the free space of the first volume in bytes: the fingerprint was new
+        /// on nearly every start.
+        /// </summary>
+        internal static string MacosDiskInput(string report)
+        {
+            var lines = (report ?? string.Empty).Split('\n');
+            for (var i = 0; i < lines.Length; i++)
+            {
+                lines[i] = lines[i].Trim(AsciiWhiteSpace);
+            }
+
+            return MacosVolumeUuid(lines, "/System/Volumes/Data") ?? MacosVolumeUuid(lines, "/") ?? "empty";
+        }
+
+        private static string? MacosVolumeUuid(string[] lines, string mountPoint)
+        {
+            var ending = ": " + mountPoint;
+            var at = Array.FindIndex(lines, line => line.EndsWith(ending, StringComparison.Ordinal));
+            if (at < 0)
+            {
+                return null;
+            }
+
+            // The lines of one volume, up to the blank line that ends them.
+            for (var i = at + 1; i < lines.Length && lines[i].Length > 0; i++)
+            {
+                var token = UuidToken.Match(lines[i]);
+                if (token.Success)
+                {
+                    return token.Value.ToLowerInvariant();
+                }
+            }
+
+            return null;
+        }
+
+        /// <summary>
+        /// What a command printed, as the Windows and Linux disk input: runs of white space become
+        /// one space, at most 256 characters; <c>empty</c> when nothing was printed and
+        /// <c>unavailable</c> when the command could not be run (<c>null</c>).
+        /// </summary>
+        internal static string CompactCommandOutput(string? output)
+        {
+            if (output is null)
+            {
+                return "unavailable";
+            }
+
+            var cleaned = string.Join(" ", output.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+            return string.IsNullOrEmpty(cleaned) ? "empty" : (cleaned.Length > 256 ? cleaned.Substring(0, 256) : cleaned);
+        }
+
+        /// <summary>What the command printed, or <c>null</c> when it could not be run or did not end within 2 s.</summary>
+        private static string? RunCommand(string fileName, string arguments)
         {
             try
             {
@@ -2748,7 +2834,7 @@ namespace AuthForge
                 using var process = Process.Start(startInfo);
                 if (process is null)
                 {
-                    return "unavailable";
+                    return null;
                 }
 
                 if (!process.WaitForExit(2000))
@@ -2762,16 +2848,14 @@ namespace AuthForge
                         // Ignore kill failures and return unavailable.
                     }
 
-                    return "unavailable";
+                    return null;
                 }
 
-                var output = process.StandardOutput.ReadToEnd();
-                var cleaned = string.Join(" ", (output ?? string.Empty).Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
-                return string.IsNullOrEmpty(cleaned) ? "empty" : (cleaned.Length > 256 ? cleaned.Substring(0, 256) : cleaned);
+                return process.StandardOutput.ReadToEnd() ?? string.Empty;
             }
             catch
             {
-                return "unavailable";
+                return null;
             }
         }
 

@@ -270,6 +270,167 @@ public class HwidTests
         Assert.Single(machine.Warnings);
     }
 
+    // ----- The disk input of the legacy fingerprint -----
+
+    private const string MacOsDescription = "darwin 24.6.0 darwin kernel version 24.6.0";
+    private const string WindowsDescription = "microsoft windows 10.0.26100";
+    private const string LinuxDescription = "linux 6.8.0-45-generic #45-ubuntu smp";
+    private const string MacOsDiskCommand = "/usr/sbin/system_profiler SPStorageDataType";
+
+    /// <summary>A pretend command line: answers by file name and records what was asked.</summary>
+    private sealed class FakeCommands
+    {
+        private readonly Func<string, string?> _answer;
+        public List<string> Asked { get; } = new();
+
+        public FakeCommands(Func<string, string?> answer) => _answer = answer;
+
+        public string? Run(string fileName, string arguments)
+        {
+            Asked.Add(fileName + " " + arguments);
+            return _answer(fileName);
+        }
+    }
+
+    private static string DiskInputOn(string system, bool isMacOs, string? output, params string[] asked)
+    {
+        var commands = new FakeCommands(_ => output);
+        var input = AuthForgeClient.DiskInput(system, isMacOs, commands.Run);
+        Assert.Equal(asked, commands.Asked);
+        return input;
+    }
+
+    private static List<(string Name, string Report, string Expected)> MacosDiskCases()
+    {
+        var section = LoadVectors().GetProperty("macosDiskInput");
+        // The command the vectors name is the one this SDK asks for on macOS.
+        Assert.Equal(MacOsDiskCommand, string.Join(" ", section.GetProperty("command").EnumerateArray().Select(e => e.GetString()!)));
+        var cases = section.GetProperty("cases").EnumerateArray()
+            .Select(c => (c.GetProperty("name").GetString()!, c.GetProperty("report").GetString()!, c.GetProperty("expected").GetString()!))
+            .ToList();
+        Assert.True(cases.Count >= 13, "macosDiskInput cases are missing");
+        return cases;
+    }
+
+    [Fact]
+    public void MacosDiskInput_MatchesVectors()
+    {
+        var cases = MacosDiskCases();
+        foreach (var (name, report, expected) in cases)
+        {
+            Assert.True(expected == AuthForgeClient.MacosDiskInput(report), $"{name}: expected {expected}, got {AuthForgeClient.MacosDiskInput(report)}");
+        }
+
+        // What the cases are there for: the same Mac gives the same input when its free space
+        // changed and whatever else is mounted, and the input is never the first volume's.
+        string Of(string name) => AuthForgeClient.MacosDiskInput(cases.Single(c => c.Name == name).Report);
+        var dataVolume = Of("data_volume");
+        Assert.Equal("7b1d9c2e-3f4a-4b5c-8d6e-9f0a1b2c3d4e", dataVolume);
+        foreach (var name in new[]
+        {
+            "data_volume_other_free_space", "data_volume_without_the_update_mount", "data_volume_with_a_disk_image_mounted",
+            "data_volume_crlf", "labels_in_another_language", "lowercase_uuid_in_the_report",
+        })
+        {
+            Assert.Equal(dataVolume, Of(name));
+        }
+        Assert.NotEqual(cases.Single(c => c.Name == "data_volume").Report, cases.Single(c => c.Name == "data_volume_other_free_space").Report);
+        Assert.Equal("a1b2c3d4-e5f6-4789-8abc-def012345678", Of("root_volume_only"));
+        Assert.Equal("a1b2c3d4-e5f6-4789-8abc-def012345678", Of("data_volume_without_a_uuid"));
+        Assert.Equal("empty", Of("empty_report"));
+    }
+
+    [Fact]
+    public void OnMacOs_TheDiskInputIsTheDataVolumesUuid_ReadFromTheWholeReport()
+    {
+        const string Asked = MacOsDiskCommand;
+        foreach (var (name, report, expected) in MacosDiskCases())
+        {
+            Assert.True(expected == DiskInputOn(MacOsDescription, true, report, Asked), name);
+            // Either sign of macOS is enough, as before.
+            Assert.True(expected == DiskInputOn(MacOsDescription, false, report, Asked), name);
+            Assert.True(expected == DiskInputOn("unix 24.6.0", true, report, Asked), name);
+        }
+
+        // The data volume is past the 256th character of the report, and its UUID is found:
+        // the report is neither compacted nor cut before it is read.
+        var dataVolume = MacosDiskCases().Single(c => c.Name == "data_volume");
+        Assert.True(dataVolume.Report.IndexOf(": /System/Volumes/Data", StringComparison.Ordinal) > 256);
+        var input = DiskInputOn(MacOsDescription, true, dataVolume.Report, Asked);
+        Assert.Equal("7b1d9c2e-3f4a-4b5c-8d6e-9f0a1b2c3d4e", input);
+        // Nothing of the free space is in it.
+        Assert.DoesNotContain("113", input);
+        Assert.DoesNotContain(" ", input);
+
+        // A report that could not be read, and one that says nothing: as before.
+        Assert.Equal("unavailable", DiskInputOn(MacOsDescription, true, null, Asked));
+        Assert.Equal("empty", DiskInputOn(MacOsDescription, true, string.Empty, Asked));
+        Assert.Equal("empty", DiskInputOn(MacOsDescription, true, " \n\t\n", Asked));
+    }
+
+    [Fact]
+    public void OnWindowsAndLinux_TheDiskInputIsWhatItWasIn320_TheCompactedOutputCutAt256()
+    {
+        const string Wmic = "wmic diskdrive get serialnumber";
+        const string Lsblk = "lsblk -ndo SERIAL";
+
+        Assert.Equal("SerialNumber S3Z9NB0K123456A WD-WCC4N0123456", DiskInputOn(
+            WindowsDescription, false, "SerialNumber    \r\r\nS3Z9NB0K123456A  \r\r\n  WD-WCC4N0123456\t\r\r\n\r\r\n", Wmic));
+        Assert.Equal("S3Z9NB0K123456A WD-WCC4N0123456", DiskInputOn(LinuxDescription, false, "S3Z9NB0K123456A\n\nWD-WCC4N0123456\n", Lsblk));
+
+        // The cut: 256 characters of the compacted text, counted after the compaction.
+        var longOutput = string.Join("\n", Enumerable.Range(0, 40).Select(i => $"  SERIAL{i:D4}  "));
+        var compacted = string.Join(" ", Enumerable.Range(0, 40).Select(i => $"SERIAL{i:D4}"));
+        Assert.Equal(439, compacted.Length);
+        Assert.Equal(compacted.Substring(0, 256), DiskInputOn(WindowsDescription, false, longOutput, Wmic));
+        Assert.Equal(compacted.Substring(0, 256), DiskInputOn(LinuxDescription, false, longOutput, Lsblk));
+        Assert.Equal(new string('a', 256), DiskInputOn(LinuxDescription, false, new string('a', 256), Lsblk));
+        Assert.Equal(new string('a', 256), DiskInputOn(LinuxDescription, false, new string('a', 257), Lsblk));
+
+        // Nothing printed is "empty" and no command is "unavailable"; on Linux both end the
+        // search, so udevadm is never asked (as in every release since 2.0).
+        Assert.Equal("empty", DiskInputOn(WindowsDescription, false, string.Empty, Wmic));
+        Assert.Equal("empty", DiskInputOn(WindowsDescription, false, " \r\n \r\n", Wmic));
+        Assert.Equal("unavailable", DiskInputOn(WindowsDescription, false, null, Wmic));
+        Assert.Equal("empty", DiskInputOn(LinuxDescription, false, "\n\n", Lsblk));
+        Assert.Equal("unavailable", DiskInputOn(LinuxDescription, false, null, Lsblk));
+
+        // Only macOS reads a storage report: the same text on Windows or Linux is compacted and
+        // cut like any other output, and its first 256 characters are not a volume UUID.
+        var report = MacosDiskCases().Single(c => c.Name == "data_volume").Report;
+        var old = string.Join(" ", report.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)).Substring(0, 256);
+        Assert.StartsWith("Storage: Macintosh HD: Free: 113.12 GB (113,124,442,112 bytes)", old);
+        Assert.Equal(old, DiskInputOn(WindowsDescription, false, report, Wmic));
+        Assert.Equal(old, DiskInputOn(LinuxDescription, false, report, Lsblk));
+
+        // Another OS has no command, and a command line that throws is no disk.
+        Assert.Equal("disk-unavailable", DiskInputOn("freebsd 14.1", false, "S3RIAL0001"));
+        Assert.Equal("disk-unavailable", AuthForgeClient.DiskInput(WindowsDescription, false, (_, _) => throw new InvalidOperationException()));
+        Assert.Equal("disk-unavailable", AuthForgeClient.DiskInput(MacOsDescription, true, (_, _) => throw new InvalidOperationException()));
+    }
+
+    [Fact]
+    public void TheDiskInputOfThisMachine_IsReadWithTheCommandOfItsOs()
+    {
+        // The OS this suite runs on, with a pretend command line: which command is asked for here.
+        var commands = new FakeCommands(_ => null);
+        var input = AuthForgeClient.DiskInput(
+            RuntimeInformation.OSDescription.ToLowerInvariant(), RuntimeInformation.IsOSPlatform(OSPlatform.OSX), commands.Run);
+        if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+        {
+            Assert.Equal(new[] { "wmic diskdrive get serialnumber" }, commands.Asked);
+        }
+        else if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
+        {
+            Assert.Equal(new[] { "lsblk -ndo SERIAL" }, commands.Asked);
+        }
+        else if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
+        {
+            Assert.Equal(new[] { MacOsDiskCommand }, commands.Asked);
+        }
+        Assert.Equal(commands.Asked.Count == 0 ? "disk-unavailable" : "unavailable", input);
+    }
+
     // What the reader of a pretend machine answers for a word of hwid_vectors.json.
     private static AuthForgeClient.MachineIdRead ReadFor(JsonElement spec)
     {

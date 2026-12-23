@@ -232,6 +232,51 @@ public partial class RenewalTests
     }
 
     [Fact]
+    public void TheRuleForAFingerprintThatIdentifiesNothing_MatchesVectors()
+    {
+        using var doc = JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "hwid_vectors.json")));
+        var unusable = doc.RootElement.GetProperty("unusable");
+        Assert.Equal(AuthForgeClient.HwidOverrideRequiredCode, unusable.GetProperty("code").GetString());
+        Assert.Equal(AuthForgeClient.HwidSourceUnavailable, unusable.GetProperty("source").GetString());
+        Assert.Equal(
+            AuthForgeClient.MissingDiskInputs,
+            unusable.GetProperty("missingDiskInputs").EnumerateArray().Select(e => e.GetString()!).ToArray());
+
+        var cases = unusable.GetProperty("macDisk").EnumerateArray().ToList();
+        Assert.True(cases.Count >= 13, "unusable.macDisk cases are missing");
+        Assert.Contains(cases, c => c.GetProperty("usable").GetBoolean());
+        Assert.Contains(cases, c => !c.GetProperty("usable").GetBoolean());
+        foreach (var item in cases)
+        {
+            var name = item.GetProperty("name").GetString()!;
+            var mac = item.GetProperty("mac").GetString()!;
+            var disk = item.GetProperty("disk").GetString()!;
+            var usable = item.GetProperty("usable").GetBoolean();
+
+            // The rule as a client applies it: the machine id cannot be read, and these are
+            // the inputs of the fallback fingerprint.
+            var warnings = new List<string>();
+            var client = OnMachine(
+                NoMachineIdFile, new AuthForgeClient.LegacyInputs(mac, "32-X64", disk), warnings,
+                () => new AuthForgeClient(AppId, AppSecret, PublicKey, apiBaseUrl: "http://127.0.0.1:9", requestTimeout: 2));
+            Assert.True((usable ? "legacy" : "unavailable") == client.HwidSource, name);
+            if (usable)
+            {
+                using var sha = SHA256.Create();
+                var legacy = Convert.ToHexString(sha.ComputeHash(Encoding.UTF8.GetBytes($"mac:{mac}|cpu:32-X64|disk:{disk}"))).ToLowerInvariant();
+                Assert.True(AuthForgeClient.HwidFromMachineId(AppId, "legacy:" + legacy) == client.GetHwid(), name);
+                Assert.True("legacy" == client.HwidReport().First(f => f.Key == "hwidSource").Value, name);
+            }
+            else
+            {
+                Assert.True(client.GetHwid().Length == 0, name);
+                Assert.True("hwid_override_required" == Assert.Throws<AuthForgeException>(() => client.CreateActivationRequest()).Code, name);
+                Assert.True(OverrideRequiredWarning == warnings.Single(), name);
+            }
+        }
+    }
+
+    [Fact]
     public void OnAMachineWithoutAUsableDeviceId_AFileForAnyDeviceWorks_AndABoundFileDoesNot()
     {
         using var doc = JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "offline_license_vectors.json")));

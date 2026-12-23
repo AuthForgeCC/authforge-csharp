@@ -168,6 +168,8 @@ namespace AuthForge
         // Written once, under _hwidLock. See SettleHwid.
         private volatile HwidState? _hwidState;
         private readonly object _hwidLock = new object();
+        // Under _hwidLock: the line about a disk command that ran out of time was written.
+        private bool _hwidRetryWarned;
         // The test hooks of the constructing thread, kept so that the read at the first use
         // and its warning go where the read at construction went.
         private readonly Func<bool, MachineIdRead>? _machineIdReader;
@@ -353,12 +355,15 @@ namespace AuthForge
         /// pre-2.0 fingerprint, used only when the machine id could not be read at construction
         /// and again at the first use of the HWID; a one-line stderr warning then names the
         /// reason) or <c>"override"</c> (<c>hwidOverride</c>). <c>"unavailable"</c> means that
-        /// this machine has no usable device ID: the machine id cannot be read and the
-        /// fallback fingerprint has neither a network address nor a disk serial, so it would
-        /// be the same on every such machine. <see cref="GetHwid"/> is then empty and every
+        /// this machine has no usable device ID: the machine id cannot be read, and the SDK
+        /// read no network address it can use and no disk serial for the fallback fingerprint,
+        /// so it would be the same on every such machine. On Linux the address the SDK takes is
+        /// the loopback interface's zeros, so treat every Linux machine or container without a
+        /// machine id as such a machine. <see cref="GetHwid"/> is then empty and every
         /// call that needs the HWID fails with <c>hwid_override_required</c>: pass
         /// <c>hwidOverride</c>. When the machine id could not be read at construction, reading
-        /// this property reads it once more, which can take up to 5 s on macOS.
+        /// this property reads it once more (on macOS up to 5 s) and, when that fails too,
+        /// runs the fingerprint's disk command (Windows up to 2 s, Linux and macOS up to 10 s).
         /// </summary>
         public string HwidSource => SettleHwid().Source;
 
@@ -2148,16 +2153,22 @@ namespace AuthForge
         /// <summary>The three inputs of the pre-2.0 fingerprint.</summary>
         internal readonly struct LegacyInputs
         {
-            public LegacyInputs(string mac, string cpu, string disk)
+            public LegacyInputs(string mac, string cpu, string disk, bool diskTimedOut = false)
             {
                 Mac = mac;
                 Cpu = cpu;
                 Disk = disk;
+                DiskTimedOut = diskTimedOut;
             }
 
             public string Mac { get; }
             public string Cpu { get; }
             public string Disk { get; }
+            /// <summary>
+            /// The disk input is <c>unavailable</c> because its command did not end in time,
+            /// not because there is no command or no serial. Not part of the fingerprint.
+            /// </summary>
+            public bool DiskTimedOut { get; }
         }
 
         /// <summary>
@@ -2193,6 +2204,12 @@ namespace AuthForge
         /// at logon may be over by then) and falls back to the legacy fingerprint, with one
         /// warning, only when that fails too. One client never reports two HWIDs: the first
         /// caller settles it under a lock and every other caller waits for that result.
+        /// The line on stderr is written by the call that settled it, after the result is
+        /// stored and the lock released: stderr may be a writer of the app's that asks this
+        /// client for its HWID, and it then gets the settled value.
+        /// One case is not settled: the machine would be refused, and its disk input is
+        /// missing only because the disk command did not end in time. That call is refused
+        /// and the next one reads again.
         /// </summary>
         private HwidState SettleHwid()
         {
@@ -2202,20 +2219,46 @@ namespace AuthForge
                 return state;
             }
 
+            string? warning;
             lock (_hwidLock)
             {
                 state = _hwidState;
-                if (state is null)
+                if (state is not null)
                 {
-                    state = SettlePendingHwid();
+                    return state;
+                }
+
+                state = SettlePendingHwid(out var settled, out warning);
+                if (settled)
+                {
                     _hwidState = state;
                 }
-                return state;
+                else if (_hwidRetryWarned)
+                {
+                    warning = null;
+                }
+                else
+                {
+                    _hwidRetryWarned = true;
+                }
             }
+
+            if (warning is not null)
+            {
+                WarnHwid(warning);
+            }
+            return state;
         }
 
-        private HwidState SettlePendingHwid()
+        /// <summary>
+        /// Under <see cref="_hwidLock"/>. Writes nothing: <paramref name="warning"/> is the
+        /// line for stderr, which the caller writes after it has released the lock.
+        /// <paramref name="settled"/> is false when the answer holds for this call only.
+        /// </summary>
+        private HwidState SettlePendingHwid(out bool settled, out string? warning)
         {
+            settled = true;
+            warning = null;
             var read = ReadMachineId(late: true);
             if (read.Id is not null)
             {
@@ -2227,19 +2270,36 @@ namespace AuthForge
             var noAddress = IsMissingMacAddress(inputs.Mac);
             if (noAddress && IsMissingDiskSerial(inputs.Disk))
             {
+                if (inputs.DiskTimedOut)
+                {
+                    // There may be a serial: the command that reads it ran out of time. A
+                    // refusal for the life of the client would rest on one slow run, so
+                    // nothing is settled and the next call reads again.
+                    var waiting = $"the OS machine id could not be read ({failure}), the SDK read no network address it can use, "
+                        + "and the command that reads the disk serial did not answer in time";
+                    settled = false;
+                    warning = $"AuthForge: this machine has no usable device ID yet ({waiting}); the SDK reads again at the next "
+                        + $"call that needs the HWID. Set hwidOverride if this goes on. See {HwidOverrideDocsUrl}";
+                    return new HwidState
+                    {
+                        Source = HwidSourceUnavailable,
+                        Unusable = waiting + "; the SDK reads again at the next call that needs the HWID",
+                    };
+                }
+
                 // Only the processor count and the architecture are left: the same HWID on
                 // every such machine, for example in every container of one size. Such an ID
                 // cannot hold a seat, so no request is sent with it.
                 var cores = inputs.Cpu.Split('-')[0];
-                var why = $"the OS machine id could not be read ({failure}) and the fallback fingerprint has no network "
-                    + $"address and no disk serial, so it would be the same on every machine with {cores} processor cores";
-                WarnHwid($"AuthForge: this machine has no usable device ID ({why}); set hwidOverride. See {HwidOverrideDocsUrl}");
+                var why = $"the OS machine id could not be read ({failure}), and the SDK read no network address it can use "
+                    + $"and no disk serial, so the fallback fingerprint would be the same on every machine with {cores} processor cores";
+                warning = $"AuthForge: this machine has no usable device ID ({why}); set hwidOverride. See {HwidOverrideDocsUrl}";
                 return new HwidState { Source = HwidSourceUnavailable, Unusable = why };
             }
 
             // The legacy fingerprint changes with network adapters and disks, so a device on
             // it can lose its seat: say so once, with the reason, instead of falling back silently.
-            WarnHwid($"AuthForge: could not read the OS machine id ({failure}); using the legacy fingerprint as the HWID");
+            warning = $"AuthForge: could not read the OS machine id ({failure}); using the legacy fingerprint as the HWID";
             return new HwidState
             {
                 Hwid = HwidFromMachineId(AppId, "legacy:" + LegacyFingerprint(inputs)),
@@ -2646,13 +2706,20 @@ namespace AuthForge
         }
 
         // Pre-2.0 fingerprint, kept only as the fallback when no OS machine id is readable.
-        // Its inputs, their order and the hash are those of every release since 2.0: a
-        // machine that is on it stays on the same HWID.
+        // Its inputs, their order and the hash are those of every release since 2.0, so a
+        // machine that is on it stays on the same HWID. The one exception is the disk input on
+        // macOS, which changed with 3.3.0 (see MacosDiskInput).
         private LegacyInputs ReadLegacyInputs()
         {
-            return _legacyInputsReader is not null
-                ? _legacyInputsReader()
-                : new LegacyInputs(SafeMacAddress(), SafeCpuInfo(), SafeDiskSerial());
+            if (_legacyInputsReader is not null)
+            {
+                return _legacyInputsReader();
+            }
+
+            var mac = SafeMacAddress();
+            var cpu = SafeCpuInfo();
+            var disk = SafeDiskSerial();
+            return new LegacyInputs(mac, cpu, disk.Input, disk.TimedOut);
         }
 
         internal static string LegacyFingerprint(LegacyInputs inputs)
@@ -2666,13 +2733,33 @@ namespace AuthForge
             return ToHexLower(hash);
         }
 
-        private string SafeMacAddress()
+        internal static string SafeMacAddress()
         {
             try
             {
-                foreach (var networkInterface in NetworkInterface.GetAllNetworkInterfaces())
+                return MacAddressInput(
+                    NetworkInterface.GetAllNetworkInterfaces().Select(networkInterface => networkInterface.GetPhysicalAddress().GetAddressBytes()));
+            }
+            catch
+            {
+                return "mac-unavailable";
+            }
+        }
+
+        /// <summary>
+        /// The network address input of the legacy fingerprint, from the physical addresses of
+        /// the interfaces in the order .NET lists them: the first one that has any bytes, as
+        /// lower-case hex without separators; <c>mac-unavailable</c> when none has. An address
+        /// of zeros is taken like any other. On Linux .NET lists the loopback interface first,
+        /// so the input there is <c>000000000000</c>: skipping it would change the HWID of
+        /// every Linux machine that is on the fingerprint. Do not "fix" this.
+        /// </summary>
+        internal static string MacAddressInput(IEnumerable<byte[]> physicalAddresses)
+        {
+            try
+            {
+                foreach (var bytes in physicalAddresses)
                 {
-                    var bytes = networkInterface.GetPhysicalAddress().GetAddressBytes();
                     if (bytes.Length > 0)
                     {
                         return BitConverter.ToString(bytes).Replace("-", string.Empty).ToLowerInvariant();
@@ -2687,12 +2774,11 @@ namespace AuthForge
             }
         }
 
-        private string SafeCpuInfo()
+        internal static string SafeCpuInfo()
         {
             try
             {
-                var value = $"{Environment.ProcessorCount}-{RuntimeInformation.ProcessArchitecture}";
-                return string.IsNullOrWhiteSpace(value) ? "cpu-unavailable" : value;
+                return CpuInput(Environment.ProcessorCount, RuntimeInformation.ProcessArchitecture);
             }
             catch
             {
@@ -2700,7 +2786,17 @@ namespace AuthForge
             }
         }
 
-        private string SafeDiskSerial()
+        /// <summary>
+        /// The processor input of the legacy fingerprint: the number of logical processors, a
+        /// hyphen, and .NET's name of the process architecture (<c>8-X64</c>, <c>10-Arm64</c>).
+        /// </summary>
+        internal static string CpuInput(int processorCount, Architecture architecture)
+        {
+            var value = $"{processorCount}-{architecture}";
+            return string.IsNullOrWhiteSpace(value) ? "cpu-unavailable" : value;
+        }
+
+        internal static DiskRead SafeDiskSerial()
         {
             return DiskInput(
                 RuntimeInformation.OSDescription.ToLowerInvariant(),
@@ -2708,47 +2804,94 @@ namespace AuthForge
                 RunCommand);
         }
 
+        // How long a disk command may take. lsblk and the macOS storage report get the 10 s
+        // the C++ SDK gives them: a run cut short gives another HWID on that start.
+        internal const int DiskCommandTimeoutMs = 2000;
+        internal const int SlowDiskCommandTimeoutMs = 10000;
+
+        /// <summary>What one run of a command gave: what it printed, or nothing, and whether it ran out of time.</summary>
+        internal readonly struct CommandRun
+        {
+            private CommandRun(string? output, bool timedOut)
+            {
+                Output = output;
+                TimedOut = timedOut;
+            }
+
+            /// <summary><c>null</c> when the command could not be run or did not end in time.</summary>
+            public string? Output { get; }
+            public bool TimedOut { get; }
+
+            public static CommandRun Printed(string output) => new CommandRun(output, false);
+            public static CommandRun NotRun => new CommandRun(null, false);
+            public static CommandRun OutOfTime => new CommandRun(null, true);
+        }
+
+        /// <summary>Runs a command with a deadline in milliseconds.</summary>
+        internal delegate CommandRun CommandRunner(string fileName, string arguments, int deadlineMs);
+
+        /// <summary>The disk input of the legacy fingerprint, and whether it is <c>unavailable</c> because the command ran out of time.</summary>
+        internal readonly struct DiskRead
+        {
+            public DiskRead(string input, bool timedOut)
+            {
+                Input = input;
+                TimedOut = timedOut;
+            }
+
+            public string Input { get; }
+            public bool TimedOut { get; }
+        }
+
         /// <summary>
         /// The disk input of the legacy fingerprint. <paramref name="system"/> is the lower-cased OS
-        /// description; <paramref name="run"/> gives what a command printed, or <c>null</c> when it
-        /// could not be run or did not end in time. On Windows and Linux the input is what it has
-        /// been since 2.0: the compacted output, cut at 256 characters. On macOS it is the data
-        /// volume's UUID (see <see cref="MacosDiskInput"/>).
+        /// description; <paramref name="run"/> runs a command. On Windows and Linux the input is
+        /// what it has been since 2.0: the compacted output, cut at 256 characters. On macOS it is
+        /// the data volume's UUID (see <see cref="MacosDiskInput"/>).
+        /// The check for Linux looks for "linux" in .NET's description of the system. Tested with
+        /// .NET 8 on December 22, 2026: the description is the distribution's name there, which
+        /// holds the word in Microsoft's Debian-based .NET image ("Debian GNU/Linux 12") and does
+        /// not on Ubuntu ("Ubuntu 24.04"), where no command is run and the input is
+        /// <c>disk-unavailable</c>. Changing the check would change the HWID of machines that are
+        /// on the fingerprint.
         /// </summary>
-        internal static string DiskInput(string system, bool isMacOs, Func<string, string, string?> run)
+        internal static DiskRead DiskInput(string system, bool isMacOs, CommandRunner run)
         {
             try
             {
                 if (system.Contains("windows", StringComparison.Ordinal))
                 {
-                    return CompactCommandOutput(run("wmic", "diskdrive get serialnumber"));
+                    var wmic = run("wmic", "diskdrive get serialnumber", DiskCommandTimeoutMs);
+                    return new DiskRead(CompactCommandOutput(wmic.Output), wmic.TimedOut);
                 }
 
                 if (system.Contains("linux", StringComparison.Ordinal))
                 {
-                    var outText = CompactCommandOutput(run("lsblk", "-ndo SERIAL"));
+                    var lsblk = run("lsblk", "-ndo SERIAL", SlowDiskCommandTimeoutMs);
+                    var outText = CompactCommandOutput(lsblk.Output);
                     if (!string.IsNullOrWhiteSpace(outText))
                     {
-                        return outText;
+                        return new DiskRead(outText, lsblk.TimedOut);
                     }
 
-                    return CompactCommandOutput(run("udevadm", "info --query=property --name=sda"));
+                    var udevadm = run("udevadm", "info --query=property --name=sda", DiskCommandTimeoutMs);
+                    return new DiskRead(CompactCommandOutput(udevadm.Output), udevadm.TimedOut);
                 }
 
                 if (system.Contains("darwin", StringComparison.Ordinal) || isMacOs)
                 {
                     // The raw report: the volumes are told apart by its lines. By its full path,
                     // like ioreg (until 3.2.0 by name, found through PATH).
-                    var report = run("/usr/sbin/system_profiler", "SPStorageDataType");
-                    return report is null ? "unavailable" : MacosDiskInput(report);
+                    var report = run("/usr/sbin/system_profiler", "SPStorageDataType", SlowDiskCommandTimeoutMs);
+                    return new DiskRead(report.Output is null ? "unavailable" : MacosDiskInput(report.Output), report.TimedOut);
                 }
             }
             catch
             {
-                return "disk-unavailable";
+                return new DiskRead("disk-unavailable", false);
             }
 
-            return "disk-unavailable";
+            return new DiskRead("disk-unavailable", false);
         }
 
         private static readonly Regex UuidToken = new Regex(
@@ -2816,8 +2959,8 @@ namespace AuthForge
             return string.IsNullOrEmpty(cleaned) ? "empty" : (cleaned.Length > 256 ? cleaned.Substring(0, 256) : cleaned);
         }
 
-        /// <summary>What the command printed, or <c>null</c> when it could not be run or did not end within 2 s.</summary>
-        private static string? RunCommand(string fileName, string arguments)
+        /// <summary>One run of a command: what it printed, that it could not be run, or that it did not end by the deadline.</summary>
+        private static CommandRun RunCommand(string fileName, string arguments, int deadlineMs)
         {
             try
             {
@@ -2834,10 +2977,10 @@ namespace AuthForge
                 using var process = Process.Start(startInfo);
                 if (process is null)
                 {
-                    return null;
+                    return CommandRun.NotRun;
                 }
 
-                if (!process.WaitForExit(2000))
+                if (!process.WaitForExit(deadlineMs))
                 {
                     try
                     {
@@ -2848,14 +2991,14 @@ namespace AuthForge
                         // Ignore kill failures and return unavailable.
                     }
 
-                    return null;
+                    return CommandRun.OutOfTime;
                 }
 
-                return process.StandardOutput.ReadToEnd() ?? string.Empty;
+                return CommandRun.Printed(process.StandardOutput.ReadToEnd() ?? string.Empty);
             }
             catch
             {
-                return null;
+                return CommandRun.NotRun;
             }
         }
 

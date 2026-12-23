@@ -8,8 +8,8 @@ namespace AuthForge.Tests;
 /// <summary>
 /// What a client says about its HWID in a request (hwidSource and the fields that go with
 /// it), and the machine without a usable device ID: the OS machine id cannot be read and
-/// the fallback fingerprint has neither a network address nor a disk serial. Part of
-/// <see cref="RenewalTests"/> for its local API and its harness.
+/// the SDK read no network address it can use and no disk serial for the fallback
+/// fingerprint. Part of <see cref="RenewalTests"/> for its local API and its harness.
 /// </summary>
 public partial class RenewalTests
 {
@@ -18,8 +18,8 @@ public partial class RenewalTests
     private static readonly AuthForgeClient.LegacyInputs DegenerateInputs = new("000000000000", "32-X64", "empty");
 
     private const string DegenerateWhy =
-        "the OS machine id could not be read (/etc/machine-id and /var/lib/dbus/machine-id are missing, unreadable or not a valid id) "
-        + "and the fallback fingerprint has no network address and no disk serial, so it would be the same on every machine "
+        "the OS machine id could not be read (/etc/machine-id and /var/lib/dbus/machine-id are missing, unreadable or not a valid id), "
+        + "and the SDK read no network address it can use and no disk serial, so the fallback fingerprint would be the same on every machine "
         + "with 32 processor cores";
 
     private const string OverrideRequiredMessage =

@@ -274,30 +274,43 @@ public class HwidTests
 
     private const string MacOsDescription = "darwin 24.6.0 darwin kernel version 24.6.0";
     private const string WindowsDescription = "microsoft windows 10.0.26100";
-    private const string LinuxDescription = "linux 6.8.0-45-generic #45-ubuntu smp";
+    // Linux as .NET 8 describes it in Microsoft's Debian-based image (tested on December 22, 2026:
+    // the distribution's name), as older runtimes did (the kernel), and Ubuntu under .NET 8,
+    // whose name does not hold the word the check looks for.
+    private const string LinuxDescription = "debian gnu/linux 12 (bookworm)";
+    private const string LinuxKernelDescription = "linux 6.8.0-45-generic #45-ubuntu smp";
+    private const string UbuntuDescription = "ubuntu 24.04.1 lts";
     private const string MacOsDiskCommand = "/usr/sbin/system_profiler SPStorageDataType";
 
     /// <summary>A pretend command line: answers by file name and records what was asked.</summary>
     private sealed class FakeCommands
     {
-        private readonly Func<string, string?> _answer;
+        private readonly Func<string, AuthForgeClient.CommandRun> _answer;
         public List<string> Asked { get; } = new();
+        public List<int> Deadlines { get; } = new();
 
-        public FakeCommands(Func<string, string?> answer) => _answer = answer;
+        public FakeCommands(Func<string, AuthForgeClient.CommandRun> answer) => _answer = answer;
 
-        public string? Run(string fileName, string arguments)
+        public AuthForgeClient.CommandRun Run(string fileName, string arguments, int deadlineMs)
         {
             Asked.Add(fileName + " " + arguments);
+            Deadlines.Add(deadlineMs);
             return _answer(fileName);
         }
     }
 
+    /// <summary>What a command printed, or that it could not be run (<c>null</c>).</summary>
+    private static AuthForgeClient.CommandRun Printed(string? output) =>
+        output is null ? AuthForgeClient.CommandRun.NotRun : AuthForgeClient.CommandRun.Printed(output);
+
     private static string DiskInputOn(string system, bool isMacOs, string? output, params string[] asked)
     {
-        var commands = new FakeCommands(_ => output);
-        var input = AuthForgeClient.DiskInput(system, isMacOs, commands.Run);
+        var commands = new FakeCommands(_ => Printed(output));
+        var read = AuthForgeClient.DiskInput(system, isMacOs, commands.Run);
         Assert.Equal(asked, commands.Asked);
-        return input;
+        // Only a command that ran out of time says so.
+        Assert.False(read.TimedOut);
+        return read.Input;
     }
 
     private static List<(string Name, string Report, string Expected)> MacosDiskCases()
@@ -405,30 +418,409 @@ public class HwidTests
 
         // Another OS has no command, and a command line that throws is no disk.
         Assert.Equal("disk-unavailable", DiskInputOn("freebsd 14.1", false, "S3RIAL0001"));
-        Assert.Equal("disk-unavailable", AuthForgeClient.DiskInput(WindowsDescription, false, (_, _) => throw new InvalidOperationException()));
-        Assert.Equal("disk-unavailable", AuthForgeClient.DiskInput(MacOsDescription, true, (_, _) => throw new InvalidOperationException()));
+        Assert.Equal("disk-unavailable", AuthForgeClient.DiskInput(WindowsDescription, false, (_, _, _) => throw new InvalidOperationException()).Input);
+        Assert.Equal("disk-unavailable", AuthForgeClient.DiskInput(MacOsDescription, true, (_, _, _) => throw new InvalidOperationException()).Input);
+
+        // The check for Linux looks for the word in .NET's description of the system. The
+        // kernel form of older runtimes has it, like the Debian name above. Ubuntu's name
+        // under .NET 8 has not: no command is run there and there is no disk input. This is
+        // how 3.2.0 behaves, and changing it would change HWIDs.
+        Assert.Equal("S3RIAL0001", DiskInputOn(LinuxKernelDescription, false, "S3RIAL0001\n", Lsblk));
+        Assert.Equal("disk-unavailable", DiskInputOn(UbuntuDescription, false, "S3RIAL0001\n"));
+    }
+
+    [Fact]
+    public void ADiskCommand_HasItsDeadline_AndOnlyARunOutOfTimeSaysSo()
+    {
+        (AuthForgeClient.DiskRead Read, FakeCommands Commands) On(string system, bool isMacOs, AuthForgeClient.CommandRun answer)
+        {
+            var commands = new FakeCommands(_ => answer);
+            return (AuthForgeClient.DiskInput(system, isMacOs, commands.Run), commands);
+        }
+
+        // wmic keeps its 2 s; lsblk and the macOS storage report have 10 s, as in the C++ SDK.
+        Assert.Equal(new[] { 2000 }, On(WindowsDescription, false, Printed("S3RIAL0001")).Commands.Deadlines);
+        Assert.Equal(new[] { 10000 }, On(LinuxDescription, false, Printed("S3RIAL0001")).Commands.Deadlines);
+        Assert.Equal(new[] { 10000 }, On(MacOsDescription, true, Printed(string.Empty)).Commands.Deadlines);
+
+        foreach (var (system, isMacOs) in new[] { (WindowsDescription, false), (LinuxDescription, false), (MacOsDescription, true) })
+        {
+            // Out of time: the input is "unavailable" as in 3.2.0, and the read says why.
+            var late = On(system, isMacOs, AuthForgeClient.CommandRun.OutOfTime);
+            Assert.Equal("unavailable", late.Read.Input);
+            Assert.True(late.Read.TimedOut);
+            Assert.Single(late.Commands.Asked);
+
+            // Not there, or nothing printed: the same words, and not "out of time".
+            var absent = On(system, isMacOs, AuthForgeClient.CommandRun.NotRun);
+            Assert.Equal("unavailable", absent.Read.Input);
+            Assert.False(absent.Read.TimedOut);
+            var silent = On(system, isMacOs, Printed(string.Empty));
+            Assert.Equal("empty", silent.Read.Input);
+            Assert.False(silent.Read.TimedOut);
+        }
+        Assert.False(On(UbuntuDescription, false, AuthForgeClient.CommandRun.OutOfTime).Read.TimedOut);
     }
 
     [Fact]
     public void TheDiskInputOfThisMachine_IsReadWithTheCommandOfItsOs()
     {
         // The OS this suite runs on, with a pretend command line: which command is asked for here.
-        var commands = new FakeCommands(_ => null);
-        var input = AuthForgeClient.DiskInput(
-            RuntimeInformation.OSDescription.ToLowerInvariant(), RuntimeInformation.IsOSPlatform(OSPlatform.OSX), commands.Run);
+        var system = RuntimeInformation.OSDescription.ToLowerInvariant();
+        var commands = new FakeCommands(_ => AuthForgeClient.CommandRun.NotRun);
+        var input = AuthForgeClient.DiskInput(system, RuntimeInformation.IsOSPlatform(OSPlatform.OSX), commands.Run).Input;
         if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
         {
             Assert.Equal(new[] { "wmic diskdrive get serialnumber" }, commands.Asked);
         }
         else if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
         {
-            Assert.Equal(new[] { "lsblk -ndo SERIAL" }, commands.Asked);
+            // Only where .NET's description of the system holds the word (see the Ubuntu case above).
+            Assert.Equal(system.Contains("linux") ? new[] { "lsblk -ndo SERIAL" } : Array.Empty<string>(), commands.Asked);
         }
         else if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
         {
             Assert.Equal(new[] { MacOsDiskCommand }, commands.Asked);
         }
         Assert.Equal(commands.Asked.Count == 0 ? "disk-unavailable" : "unavailable", input);
+    }
+
+    // ----- The network address and the processor input of the legacy fingerprint -----
+
+    private static string Mac(params byte[][] physicalAddresses) => AuthForgeClient.MacAddressInput(physicalAddresses);
+
+    private static IEnumerable<byte[]> ThenThrows(params byte[][] physicalAddresses)
+    {
+        foreach (var address in physicalAddresses)
+        {
+            yield return address;
+        }
+        throw new InvalidOperationException("the listing failed");
+    }
+
+    [Fact]
+    public void TheNetworkAddressInput_IsTheFirstListedAddressAsItIs_ZerosIncluded()
+    {
+        var loopback = new byte[6];
+        var docker = new byte[] { 0x02, 0x42, 0xAC, 0x11, 0x00, 0x02 };
+        var wired = new byte[] { 0xA4, 0xB1, 0xC2, 0xD3, 0xE4, 0xF5 };
+
+        // An address of zeros is taken like any other. On Linux .NET lists the loopback
+        // interface first, so this is the input of every Linux machine on the fingerprint:
+        // a version that skipped it would give all of them another HWID.
+        Assert.Equal("000000000000", Mac(loopback, docker));
+        Assert.Equal("000000000000", Mac(loopback));
+        Assert.Equal("000000000000", Mac(Array.Empty<byte>(), loopback, wired));
+
+        // Which interface: the first in .NET's order that has an address at all.
+        Assert.Equal("0242ac110002", Mac(docker, wired));
+        Assert.Equal("a4b1c2d3e4f5", Mac(wired, docker));
+        Assert.Equal("a4b1c2d3e4f5", Mac(Array.Empty<byte>(), Array.Empty<byte>(), wired, docker));
+        // The listing is not read past that one.
+        Assert.Equal("000000000000", AuthForgeClient.MacAddressInput(ThenThrows(loopback)));
+
+        // The text form: every byte as two lower-case hex digits, no separators, whatever the length.
+        Assert.Equal("0a002700000b", Mac(new byte[] { 0x0A, 0x00, 0x27, 0x00, 0x00, 0x0B }));
+        Assert.Equal("0002c90300a1b2c3", Mac(new byte[] { 0x00, 0x02, 0xC9, 0x03, 0x00, 0xA1, 0xB2, 0xC3 }));
+        Assert.Equal("ff", Mac(new byte[] { 0xFF }));
+
+        // No interface with an address, or a listing that fails: the fixed word.
+        Assert.Equal("mac-unavailable", Mac());
+        Assert.Equal("mac-unavailable", Mac(Array.Empty<byte>(), Array.Empty<byte>()));
+        Assert.Equal("mac-unavailable", AuthForgeClient.MacAddressInput(ThenThrows()));
+        Assert.Equal("mac-unavailable", AuthForgeClient.MacAddressInput(ThenThrows(Array.Empty<byte>())));
+    }
+
+    [Fact]
+    public void TheProcessorInput_IsTheCountAHyphenAndDotNetsNameOfTheArchitecture()
+    {
+        Assert.Equal("8-X64", AuthForgeClient.CpuInput(8, Architecture.X64));
+        Assert.Equal("32-X64", AuthForgeClient.CpuInput(32, Architecture.X64));
+        Assert.Equal("4-X86", AuthForgeClient.CpuInput(4, Architecture.X86));
+        Assert.Equal("10-Arm64", AuthForgeClient.CpuInput(10, Architecture.Arm64));
+        Assert.Equal("1-Arm", AuthForgeClient.CpuInput(1, Architecture.Arm));
+    }
+
+    [Fact]
+    public void OnThisMachine_TheInputsAreReadAsIn320_AndGoIntoTheFingerprintInTheirPlaces()
+    {
+        // The processor input of this machine.
+        var cpu = AuthForgeClient.SafeCpuInfo();
+        Assert.Equal(Environment.ProcessorCount + "-" + RuntimeInformation.ProcessArchitecture, cpu);
+        Assert.Matches("^[1-9][0-9]*-(X86|X64|Arm|Arm64|Wasm|S390x|LoongArch64|Armv6|Ppc64le|RiscV64)$", cpu);
+
+        // The network address of this machine: the first interface .NET lists that has one.
+        var listed = System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces();
+        var first = listed.Select(i => i.GetPhysicalAddress().GetAddressBytes()).FirstOrDefault(bytes => bytes.Length > 0);
+        var mac = AuthForgeClient.SafeMacAddress();
+        Assert.Equal(first is null ? "mac-unavailable" : Convert.ToHexString(first).ToLowerInvariant(), mac);
+        if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux) && listed.Length > 0
+            && listed[0].NetworkInterfaceType == System.Net.NetworkInformation.NetworkInterfaceType.Loopback
+            && listed[0].GetPhysicalAddress().GetAddressBytes().Length > 0)
+        {
+            // What the README says about Linux: the loopback comes first, and its zeros are the input.
+            Assert.Equal("000000000000", mac);
+        }
+
+        // A client whose machine id cannot be read takes exactly these three, in this order.
+        var disk = AuthForgeClient.SafeDiskSerial();
+        var machine = new FakeMachine(_ => Failed("no-file"), realInputs: true);
+        var client = machine.Construct();
+        if (AuthForgeClient.IsMissingMacAddress(mac) && AuthForgeClient.IsMissingDiskSerial(disk.Input))
+        {
+            Assert.Equal("unavailable", client.HwidSource);
+            return;
+        }
+        using var sha = System.Security.Cryptography.SHA256.Create();
+        var legacy = Convert.ToHexString(sha.ComputeHash(Encoding.UTF8.GetBytes($"mac:{mac}|cpu:{cpu}|disk:{disk.Input}"))).ToLowerInvariant();
+        Assert.Equal(AuthForgeClient.HwidFromMachineId("test-app", "legacy:" + legacy), client.GetHwid());
+        Assert.Equal("legacy", client.HwidSource);
+    }
+
+    // ----- A stderr that asks the client for its HWID -----
+
+    /// <summary>
+    /// The stderr of an app that adds the device ID to every line it logs: each line written
+    /// to it asks the client for its HWID and where it came from.
+    /// </summary>
+    private sealed class HwidAskingWriter : TextWriter
+    {
+        private int _depth;
+        public AuthForgeClient? Client { get; set; }
+        public List<(string Line, string Hwid, string Source)> Lines { get; } = new();
+        public int WritesWhileWriting { get; private set; }
+
+        public override Encoding Encoding => Encoding.UTF8;
+
+        public override void WriteLine(string? value)
+        {
+            if (Client is null || value is null || !value.StartsWith("AuthForge: ", StringComparison.Ordinal))
+            {
+                return;
+            }
+            if (_depth > 0)
+            {
+                // The SDK wrote a line while it was answering this writer. Asking again from
+                // here is what ends in a stack overflow, so this only counts it.
+                WritesWhileWriting++;
+                return;
+            }
+            _depth++;
+            try
+            {
+                Lines.Add((value, Client.GetHwid(), Client.HwidSource));
+            }
+            finally
+            {
+                _depth--;
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData("fallback")]
+    [InlineData("refused")]
+    [InlineData("not-settled")]
+    public void AStderrThatAsksForTheHwid_GetsTheSettledValue_AndTheLineIsWrittenOnce(string path)
+    {
+        var inputs = path switch
+        {
+            "fallback" => RealInputs,
+            "refused" => new AuthForgeClient.LegacyInputs("000000000000", "8-X64", "empty"),
+            _ => new AuthForgeClient.LegacyInputs("000000000000", "8-X64", "unavailable", diskTimedOut: true),
+        };
+        var machine = new FakeMachine(_ => Failed("no-file"), inputs);
+        var writer = new HwidAskingWriter();
+        var stderr = Console.Error;
+        string hwid = "not read", source = "not read";
+        var use = Task.Run(() =>
+        {
+            var client = machine.Construct(warningsToStderr: true);
+            writer.Client = client;
+            Console.SetError(writer);
+            try
+            {
+                hwid = client.GetHwid();
+                source = client.HwidSource;
+            }
+            finally
+            {
+                Console.SetError(stderr);
+            }
+        });
+        try
+        {
+            // The deadline: a client that waits for itself must fail this test, not stop the suite.
+            Assert.True(use.Wait(TimeSpan.FromSeconds(30)), "the first use of the HWID did not return");
+        }
+        finally
+        {
+            Console.SetError(stderr);
+        }
+
+        // One line, written after the result was stored: the writer was not entered again
+        // while it asked, and what it was told is what the client says afterwards.
+        Assert.Equal(0, writer.WritesWhileWriting);
+        var line = Assert.Single(writer.Lines);
+        Assert.Equal(hwid, line.Hwid);
+        Assert.Equal(source, line.Source);
+        switch (path)
+        {
+            case "fallback":
+                Assert.Equal(FallbackWarning("the read failed"), line.Line);
+                Assert.Equal("legacy", source);
+                Assert.Equal(AuthForgeClient.HwidFromMachineId("test-app", "legacy:" + AuthForgeClient.LegacyFingerprint(RealInputs)), hwid);
+                Assert.Equal(new[] { false, true }, machine.Reads);
+                Assert.Equal(1, machine.InputReads);
+                break;
+            case "refused":
+                Assert.StartsWith("AuthForge: this machine has no usable device ID (", line.Line);
+                Assert.Equal("unavailable", source);
+                Assert.Equal(string.Empty, hwid);
+                Assert.Equal(new[] { false, true }, machine.Reads);
+                Assert.Equal(1, machine.InputReads);
+                break;
+            default:
+                // Nothing is settled here, so every question reads again (GetHwid, the two of
+                // the writer, HwidSource), but the line is not written again.
+                Assert.StartsWith("AuthForge: this machine has no usable device ID yet (", line.Line);
+                Assert.Equal("unavailable", source);
+                Assert.Equal(string.Empty, hwid);
+                Assert.Equal(4, machine.InputReads);
+                break;
+        }
+    }
+
+    // ----- A disk command that ran out of time -----
+
+    private static readonly AuthForgeClient.LegacyInputs NoAddressDiskOutOfTime = new("000000000000", "8-X64", "unavailable", diskTimedOut: true);
+
+    private const string OutOfTimeWhy =
+        "the OS machine id could not be read (the read failed), the SDK read no network address it can use, "
+        + "and the command that reads the disk serial did not answer in time";
+
+    private const string OutOfTimeWarning =
+        "AuthForge: this machine has no usable device ID yet (" + OutOfTimeWhy + "); the SDK reads again at the next call that needs the HWID. "
+        + "Set hwidOverride if this goes on. See https://docs.authforge.cc/features/hwid-override";
+
+    private const string OutOfTimeMessage =
+        "hwid_override_required: this machine has no usable device ID: " + OutOfTimeWhy
+        + "; the SDK reads again at the next call that needs the HWID. Set hwidOverride to an identifier you control. "
+        + "See https://docs.authforge.cc/features/hwid-override";
+
+    private static string Fingerprint320(string mac, string cpu, string disk)
+    {
+        using var sha = System.Security.Cryptography.SHA256.Create();
+        var legacy = Convert.ToHexString(sha.ComputeHash(Encoding.UTF8.GetBytes($"mac:{mac}|cpu:{cpu}|disk:{disk}"))).ToLowerInvariant();
+        return AuthForgeClient.HwidFromMachineId("test-app", "legacy:" + legacy);
+    }
+
+    [Fact]
+    public void ADiskCommandOutOfTime_ThenASerial_GivesThe320FingerprintOfThatSerial()
+    {
+        var machine = new FakeMachine(
+            _ => Failed("no-file"),
+            read => read == 1 ? NoAddressDiskOutOfTime : new AuthForgeClient.LegacyInputs("000000000000", "8-X64", "S3RIAL0001"));
+        var failures = new List<Exception?>();
+        var client = machine.Construct(onFailure: (_, ex) => failures.Add(ex));
+
+        // This call is refused as on a machine without a usable device ID, and nothing is sent
+        // (the port is closed: a request would give network_error).
+        Assert.False(client.Login("AAAA-BBBB-CCCC-DDDD"));
+        Assert.Equal("hwid_override_required", client.LastFailure?.Code);
+        Assert.Equal(OutOfTimeMessage, Assert.IsType<AuthForgeException>(Assert.Single(failures)).Message);
+        Assert.Equal(new[] { OutOfTimeWarning }, machine.Warnings);
+
+        // The next call reads again: the machine id first, then the inputs.
+        Assert.Equal(Fingerprint320("000000000000", "8-X64", "S3RIAL0001"), client.GetHwid());
+        Assert.Equal("legacy", client.HwidSource);
+        Assert.Equal(new[] { false, true, true }, machine.Reads);
+        Assert.Equal(2, machine.InputReads);
+        Assert.Equal(new[] { OutOfTimeWarning, FallbackWarning("the read failed") }, machine.Warnings);
+        Assert.Equal("none", Report(client)["hwidFallbackAddress"]);
+
+        // Settled: nothing is read again.
+        Assert.Equal(Fingerprint320("000000000000", "8-X64", "S3RIAL0001"), client.GetHwid());
+        Assert.Equal(2, machine.InputReads);
+    }
+
+    [Fact]
+    public void ADiskCommandOutOfTime_ThenNoSerial_SettlesAsAMachineWithoutAUsableDeviceId()
+    {
+        var machine = new FakeMachine(
+            _ => Failed("no-file"),
+            read => read == 1 ? NoAddressDiskOutOfTime : new AuthForgeClient.LegacyInputs("000000000000", "8-X64", "empty"));
+        var client = machine.Construct();
+
+        // For the call that met the slow command the accessors answer as on a refused machine.
+        Assert.Equal("unavailable", client.HwidSource);
+        Assert.Equal(new[] { OutOfTimeWarning }, machine.Warnings);
+
+        // The second read printed nothing: that is final.
+        Assert.Equal(string.Empty, client.GetHwid());
+        Assert.Equal("unavailable", client.HwidSource);
+        var refused = Assert.Throws<AuthForgeException>(() => client.CreateActivationRequest());
+        Assert.Equal("hwid_override_required", refused.Code);
+        Assert.DoesNotContain("reads again", refused.Message);
+        Assert.Contains("no disk serial", refused.Message);
+        Assert.Equal(new[] { false, true, true }, machine.Reads);
+        Assert.Equal(2, machine.InputReads);
+        Assert.Equal(2, machine.Warnings.Count);
+        Assert.StartsWith("AuthForge: this machine has no usable device ID (", machine.Warnings[1]);
+    }
+
+    [Fact]
+    public void ADiskCommandOutOfTimeTwice_StaysUnsettled_AndItsLineIsWrittenOnce()
+    {
+        var machine = new FakeMachine(
+            _ => Failed("no-file"),
+            read => read <= 3 ? NoAddressDiskOutOfTime : new AuthForgeClient.LegacyInputs("000000000000", "8-X64", "S3RIAL0001"));
+        var client = machine.Construct();
+
+        Assert.Equal(string.Empty, client.GetHwid());
+        Assert.Equal("unavailable", client.HwidSource);
+        var refused = Assert.Throws<AuthForgeException>(() => client.CreateActivationRequest());
+        Assert.Equal("hwid_override_required", refused.Code);
+        Assert.Equal(OutOfTimeMessage, refused.Message);
+        // Three calls, three reads of the machine id and of the inputs, one line.
+        Assert.Equal(new[] { false, true, true, true }, machine.Reads);
+        Assert.Equal(3, machine.InputReads);
+        Assert.Equal(new[] { OutOfTimeWarning }, machine.Warnings);
+
+        // The command answers at the fourth call.
+        Assert.Equal(Fingerprint320("000000000000", "8-X64", "S3RIAL0001"), client.GetHwid());
+        Assert.Equal(4, machine.InputReads);
+    }
+
+    [Fact]
+    public void ADiskCommandOutOfTime_OnAMachineWithANetworkAddress_IsThe320FingerprintAtOnce()
+    {
+        var machine = new FakeMachine(
+            _ => Failed("no-file"), new AuthForgeClient.LegacyInputs("a4b1c2d3e4f5", "8-X64", "unavailable", diskTimedOut: true));
+        var client = machine.Construct();
+
+        // 3.2.0 took "unavailable" for the disk and went on. So does this client, for good.
+        Assert.Equal(Fingerprint320("a4b1c2d3e4f5", "8-X64", "unavailable"), client.GetHwid());
+        Assert.Equal("legacy", client.HwidSource);
+        Assert.Equal(Fingerprint320("a4b1c2d3e4f5", "8-X64", "unavailable"), client.GetHwid());
+        Assert.Equal(new[] { false, true }, machine.Reads);
+        Assert.Equal(1, machine.InputReads);
+        Assert.Equal(new[] { FallbackWarning("the read failed") }, machine.Warnings);
+    }
+
+    [Fact]
+    public void ADiskCommandThatIsNotThere_OnAMachineWithoutAnAddress_IsRefusedForGoodAtOnce()
+    {
+        // "unavailable" because the command could not be started, not because it was slow.
+        var machine = new FakeMachine(_ => Failed("no-file"), new AuthForgeClient.LegacyInputs("000000000000", "8-X64", "unavailable"));
+        var client = machine.Construct();
+
+        Assert.Equal("unavailable", client.HwidSource);
+        Assert.Equal(string.Empty, client.GetHwid());
+        Assert.DoesNotContain("reads again", Assert.Throws<AuthForgeException>(() => client.CreateActivationRequest()).Message);
+        Assert.Equal(new[] { false, true }, machine.Reads);
+        Assert.Equal(1, machine.InputReads);
+        Assert.StartsWith("AuthForge: this machine has no usable device ID (", Assert.Single(machine.Warnings));
     }
 
     // What the reader of a pretend machine answers for a word of hwid_vectors.json.
@@ -520,35 +912,47 @@ public class HwidTests
     private sealed class FakeMachine
     {
         private readonly Func<bool, AuthForgeClient.MachineIdRead> _reader;
-        private readonly AuthForgeClient.LegacyInputs? _inputs;
+        private readonly Func<int, AuthForgeClient.LegacyInputs>? _inputs;
+        private readonly bool _realInputs;
         private readonly object _gate = new();
         private readonly List<bool> _reads = new();
         private readonly List<string> _warnings = new();
         private int _inputReads;
 
-        public FakeMachine(Func<bool, AuthForgeClient.MachineIdRead> reader, AuthForgeClient.LegacyInputs? inputs = null)
+        public FakeMachine(Func<bool, AuthForgeClient.MachineIdRead> reader, AuthForgeClient.LegacyInputs? inputs = null, bool realInputs = false)
         {
             _reader = reader;
-            _inputs = inputs;
+            _inputs = inputs is null ? null : _ => inputs.Value;
+            _realInputs = realInputs;
+        }
+
+        /// <summary>The inputs of the legacy fingerprint by how often they were read (1, 2, ...).</summary>
+        public FakeMachine(Func<bool, AuthForgeClient.MachineIdRead> reader, Func<int, AuthForgeClient.LegacyInputs> inputsByRead)
+        {
+            _reader = reader;
+            _inputs = inputsByRead;
         }
 
         public IReadOnlyList<bool> Reads { get { lock (_gate) { return _reads.ToList(); } } }
         public IReadOnlyList<string> Warnings { get { lock (_gate) { return _warnings.ToList(); } } }
         public int InputReads => Volatile.Read(ref _inputReads);
 
-        public AuthForgeClient Construct(string? hwidOverride = null, string apiBaseUrl = "http://127.0.0.1:9", Action<string, Exception?>? onFailure = null)
+        public AuthForgeClient Construct(
+            string? hwidOverride = null, string apiBaseUrl = "http://127.0.0.1:9", Action<string, Exception?>? onFailure = null,
+            bool warningsToStderr = false)
         {
             AuthForgeClient.MachineIdReaderForTests = late =>
             {
                 lock (_gate) { _reads.Add(late); }
                 return _reader(late);
             };
-            AuthForgeClient.LegacyInputsReaderForTests = () =>
+            AuthForgeClient.LegacyInputsReaderForTests = _realInputs ? null : () =>
             {
-                Interlocked.Increment(ref _inputReads);
-                return _inputs ?? throw new InvalidOperationException("the legacy fingerprint must not be taken");
+                var read = Interlocked.Increment(ref _inputReads);
+                return _inputs is null ? throw new InvalidOperationException("the legacy fingerprint must not be taken") : _inputs(read);
             };
-            AuthForgeClient.ConstructionWarnHookForTests = message => { lock (_gate) { _warnings.Add(message); } };
+            AuthForgeClient.ConstructionWarnHookForTests =
+                warningsToStderr ? null : message => { lock (_gate) { _warnings.Add(message); } };
             try
             {
                 return new AuthForgeClient(

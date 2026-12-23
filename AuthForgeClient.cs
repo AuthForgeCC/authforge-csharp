@@ -170,6 +170,11 @@ namespace AuthForge
         private readonly object _hwidLock = new object();
         // Under _hwidLock: the line about a disk command that ran out of time was written.
         private bool _hwidRetryWarned;
+        // How many reads ended without settling the HWID, and what the last of them answered.
+        // Written under _hwidLock. A caller that waited for the lock while such a read ended
+        // takes that answer and starts no disk command of its own.
+        private int _hwidUnsettledReads;
+        private HwidState? _hwidUnsettled;
         // The test hooks of the constructing thread, kept so that the read at the first use
         // and its warning go where the read at construction went.
         private readonly Func<bool, MachineIdRead>? _machineIdReader;
@@ -2208,8 +2213,9 @@ namespace AuthForge
         /// stored and the lock released: stderr may be a writer of the app's that asks this
         /// client for its HWID, and it then gets the settled value.
         /// One case is not settled: the machine would be refused, and its disk input is
-        /// missing only because the disk command did not end in time. That call is refused
-        /// and the next one reads again.
+        /// missing only because the disk command did not end in time. That call is refused,
+        /// and so is every call that was waiting for it: they take its answer and run no
+        /// command of their own. A call that begins after that read ended reads again.
         /// </summary>
         private HwidState SettleHwid()
         {
@@ -2219,6 +2225,7 @@ namespace AuthForge
                 return state;
             }
 
+            var unsettledReadsSeen = Volatile.Read(ref _hwidUnsettledReads);
             string? warning;
             lock (_hwidLock)
             {
@@ -2228,18 +2235,29 @@ namespace AuthForge
                     return state;
                 }
 
+                if (_hwidUnsettledReads != unsettledReadsSeen && _hwidUnsettled is not null)
+                {
+                    // A read ended without settling while this call waited for the lock.
+                    return _hwidUnsettled;
+                }
+
                 state = SettlePendingHwid(out var settled, out warning);
                 if (settled)
                 {
                     _hwidState = state;
                 }
-                else if (_hwidRetryWarned)
-                {
-                    warning = null;
-                }
                 else
                 {
-                    _hwidRetryWarned = true;
+                    _hwidUnsettled = state;
+                    Volatile.Write(ref _hwidUnsettledReads, _hwidUnsettledReads + 1);
+                    if (_hwidRetryWarned)
+                    {
+                        warning = null;
+                    }
+                    else
+                    {
+                        _hwidRetryWarned = true;
+                    }
                 }
             }
 
@@ -2960,7 +2978,7 @@ namespace AuthForge
         }
 
         /// <summary>One run of a command: what it printed, that it could not be run, or that it did not end by the deadline.</summary>
-        private static CommandRun RunCommand(string fileName, string arguments, int deadlineMs)
+        internal static CommandRun RunCommand(string fileName, string arguments, int deadlineMs)
         {
             try
             {

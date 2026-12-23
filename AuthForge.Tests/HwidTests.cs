@@ -463,6 +463,33 @@ public class HwidTests
     }
 
     [Fact]
+    public void ARealCommandThatDoesNotEndByItsDeadline_IsReportedAsOutOfTime_AndOneThatCannotBeStartedIsNot()
+    {
+        // No pretend command line here: a program of this system that sleeps past the deadline.
+        var windows = RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
+        var clock = Stopwatch.StartNew();
+        var slow = windows
+            ? AuthForgeClient.RunCommand("powershell.exe", "-NoProfile -NonInteractive -Command Start-Sleep -Seconds 30", 500)
+            : AuthForgeClient.RunCommand("sleep", "30", 500);
+        Assert.True(slow.TimedOut, "a command that did not end by its deadline must say so");
+        Assert.Null(slow.Output);
+        // It was not waited for: the run ended at the deadline, not after the 30 s.
+        Assert.InRange(clock.Elapsed, TimeSpan.FromMilliseconds(400), TimeSpan.FromSeconds(20));
+
+        // A command that is not there gives the same missing output, and is not "out of time".
+        var absent = AuthForgeClient.RunCommand("authforge-no-such-command-fix6", string.Empty, 500);
+        Assert.False(absent.TimedOut);
+        Assert.Null(absent.Output);
+
+        // One that ends in time is what it printed.
+        var quick = windows
+            ? AuthForgeClient.RunCommand("cmd.exe", "/c echo S3RIAL0001", 10000)
+            : AuthForgeClient.RunCommand("echo", "S3RIAL0001", 10000);
+        Assert.False(quick.TimedOut);
+        Assert.Equal("S3RIAL0001", quick.Output?.Trim());
+    }
+
+    [Fact]
     public void TheDiskInputOfThisMachine_IsReadWithTheCommandOfItsOs()
     {
         // The OS this suite runs on, with a pretend command line: which command is asked for here.
@@ -790,6 +817,71 @@ public class HwidTests
         // The command answers at the fourth call.
         Assert.Equal(Fingerprint320("000000000000", "8-X64", "S3RIAL0001"), client.GetHwid());
         Assert.Equal(4, machine.InputReads);
+    }
+
+    [Fact]
+    public void CallersThatWaitedForAReadThatEndedUnsettled_TakeItsAnswer_AndOnlyALaterCallReadsAgain()
+    {
+        const int threads = 8;
+        var workers = new List<Thread>();
+        using var started = new CountdownEvent(threads);
+        var machine = new FakeMachine(
+            _ => Failed("no-file"),
+            read =>
+            {
+                if (read == 1)
+                {
+                    // The slow disk command: it ends once every other caller waits for this read.
+                    started.Wait(TimeSpan.FromSeconds(10));
+                    var reader = Thread.CurrentThread;
+                    var clock = Stopwatch.StartNew();
+                    while (clock.Elapsed < TimeSpan.FromSeconds(10)
+                        && workers.Any(t => t != reader && (t.ThreadState & System.Threading.ThreadState.WaitSleepJoin) == 0))
+                    {
+                        Thread.Sleep(10);
+                    }
+                    Thread.Sleep(100);
+                }
+                return NoAddressDiskOutOfTime;
+            });
+        var client = machine.Construct();
+
+        var answers = new string[threads];
+        workers.AddRange(Enumerable.Range(0, threads).Select(n => new Thread(() =>
+        {
+            started.Signal();
+            // One call each: a second call would begin after the read ended, and read again.
+            switch (n % 3)
+            {
+                case 0:
+                    answers[n] = "hwid:" + client.GetHwid();
+                    break;
+                case 1:
+                    answers[n] = "source:" + client.HwidSource;
+                    break;
+                default:
+                    answers[n] = "error:" + Assert.Throws<AuthForgeException>(() => client.CreateActivationRequest()).Message;
+                    break;
+            }
+        })));
+        workers.ForEach(t => t.Start());
+        workers.ForEach(t => Assert.True(t.Join(TimeSpan.FromSeconds(30))));
+
+        // Every caller has the answer of the one read: refused for this call, nothing settled.
+        for (var n = 0; n < threads; n++)
+        {
+            Assert.Equal(n % 3 == 0 ? "hwid:" : n % 3 == 1 ? "source:unavailable" : "error:" + OutOfTimeMessage, answers[n]);
+        }
+        // One read of the machine id and one disk command for the eight callers, and one line.
+        Assert.Equal(new[] { false, true }, machine.Reads);
+        Assert.Equal(1, machine.InputReads);
+        Assert.Equal(new[] { OutOfTimeWarning }, machine.Warnings);
+
+        // A call that begins after that read ended reads again.
+        Assert.Equal(string.Empty, client.GetHwid());
+        Assert.Equal(new[] { false, true, true }, machine.Reads);
+        Assert.Equal(2, machine.InputReads);
+        Assert.Equal(new[] { OutOfTimeWarning }, machine.Warnings);
     }
 
     [Fact]
